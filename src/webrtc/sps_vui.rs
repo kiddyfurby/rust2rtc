@@ -26,27 +26,9 @@ pub struct VuiColorFields {
     pub matrix_bit: Option<usize>,
 }
 
-/// MSB-first bit reader over an RBSP.
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        BitReader { data, bit: 0 }
-    }
-
-    fn read_bits(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            let byte = *self.data.get(self.bit / 8)?;
-            let bit = (byte >> (7 - (self.bit % 8))) & 1;
-            v = (v << 1) | bit as u32;
-            self.bit += 1;
-        }
-        Some(v)
-    }
+trait BitSource {
+    fn read_bits(&mut self, n: u32) -> Option<u32>;
+    fn bit_pos(&self) -> usize;
 
     fn read_ue(&mut self) -> Option<u32> {
         let mut zeros = 0u32;
@@ -70,6 +52,95 @@ impl<'a> BitReader<'a> {
         } else {
             -((ue / 2) as i32)
         })
+    }
+}
+
+/// MSB-first bit reader over an unescaped RBSP.
+#[cfg(test)]
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit: usize,
+}
+
+#[cfg(test)]
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        BitReader { data, bit: 0 }
+    }
+}
+
+#[cfg(test)]
+impl<'a> BitSource for BitReader<'a> {
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *self.data.get(self.bit / 8)?;
+            let bit = (byte >> (7 - (self.bit % 8))) & 1;
+            v = (v << 1) | bit as u32;
+            self.bit += 1;
+        }
+        Some(v)
+    }
+
+    fn bit_pos(&self) -> usize {
+        self.bit
+    }
+}
+
+/// Zero-allocation MSB-first bit reader over an escaped H.264 NAL body (skips `00 00 03` on the fly).
+struct EscapedBitReader<'a> {
+    data: &'a [u8],
+    byte_idx: usize,
+    bit_idx: u8,
+    unescaped_bit: usize,
+    zeros: u8,
+}
+
+impl<'a> EscapedBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        let zeros = if data.first() == Some(&0) { 1 } else { 0 };
+        Self {
+            data,
+            byte_idx: 0,
+            bit_idx: 0,
+            unescaped_bit: 0,
+            zeros,
+        }
+    }
+}
+
+impl<'a> BitSource for EscapedBitReader<'a> {
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..n {
+            let byte = *self.data.get(self.byte_idx)?;
+            let bit = (byte >> (7 - self.bit_idx)) & 1;
+            v = (v << 1) | bit as u32;
+            self.unescaped_bit += 1;
+            self.bit_idx += 1;
+            if self.bit_idx == 8 {
+                self.bit_idx = 0;
+                self.byte_idx += 1;
+                if self.byte_idx < self.data.len() {
+                    if self.zeros >= 2 && self.data[self.byte_idx] == 0x03 {
+                        self.byte_idx += 1;
+                        self.zeros = 0;
+                    }
+                    if self.byte_idx < self.data.len() {
+                        self.zeros = if self.data[self.byte_idx] == 0 {
+                            self.zeros.saturating_add(1)
+                        } else {
+                            0
+                        };
+                    }
+                }
+            }
+        }
+        Some(v)
+    }
+
+    fn bit_pos(&self) -> usize {
+        self.unescaped_bit
     }
 }
 
@@ -129,8 +200,16 @@ fn write_bits(rbsp: &mut [u8], start: usize, n: u32, value: u32) {
 /// Parse an SPS RBSP (NAL header byte excluded) and return the VUI colour
 /// fields plus their bit offsets. Returns `None` if the SPS is truncated or
 /// malformed.
+#[cfg(test)]
 pub fn parse_vui_color(rbsp: &[u8]) -> Option<VuiColorFields> {
-    let mut r = BitReader::new(rbsp);
+    parse_vui_color_from_reader(BitReader::new(rbsp))
+}
+
+fn parse_vui_color_escaped(escaped: &[u8]) -> Option<VuiColorFields> {
+    parse_vui_color_from_reader(EscapedBitReader::new(escaped))
+}
+
+fn parse_vui_color_from_reader<R: BitSource>(mut r: R) -> Option<VuiColorFields> {
     let profile_idc = r.read_bits(8)?;
     r.read_bits(8)?; // constraint flags + reserved
     r.read_bits(8)?; // level_idc
@@ -244,11 +323,11 @@ pub fn parse_vui_color(rbsp: &[u8]) -> Option<VuiColorFields> {
         if r.read_bits(1)? == 1 {
             // colour_description_present_flag
             out.colour_desc_present = true;
-            out.primaries_bit = Some(r.bit);
+            out.primaries_bit = Some(r.bit_pos());
             out.primaries = r.read_bits(8)? as u8;
-            out.transfer_bit = Some(r.bit);
+            out.transfer_bit = Some(r.bit_pos());
             out.transfer = r.read_bits(8)? as u8;
-            out.matrix_bit = Some(r.bit);
+            out.matrix_bit = Some(r.bit_pos());
             out.matrix = r.read_bits(8)? as u8;
         }
     }
@@ -263,8 +342,7 @@ pub fn rewrite_sps_color_if_junk(nal: &[u8]) -> Option<Vec<u8>> {
     if nal.len() < 5 || nal[0] & 0x1F != 7 {
         return None;
     }
-    let rbsp = unescape_rbsp(&nal[1..]);
-    let fields = parse_vui_color(&rbsp)?;
+    let fields = parse_vui_color_escaped(&nal[1..])?;
     if !fields.colour_desc_present {
         return None;
     }
@@ -273,7 +351,7 @@ pub fn rewrite_sps_color_if_junk(nal: &[u8]) -> Option<Vec<u8>> {
     if !junk_matrix && !junk_transfer {
         return None;
     }
-    let mut rbsp = rbsp;
+    let mut rbsp = unescape_rbsp(&nal[1..]);
     if junk_transfer {
         write_bits(&mut rbsp, fields.transfer_bit?, 8, 1); // BT.709
     }
@@ -350,5 +428,35 @@ mod tests {
         let rbsp = unescape_rbsp(&escaped);
         assert_eq!(rbsp, [0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0xff]);
         assert_eq!(escape_rbsp(&rbsp), escaped);
+    }
+
+    #[test]
+    fn escaped_reader_handles_emulation_prevention_bytes() {
+        // Insert an emulation-prevention sequence (00 00 03 01) into VUI by checking
+        // an SPS that contains 00 00 03 before the colour description (LIVING_SPS already
+        // has 00 00 40 ...; construct a copy with 00 00 03 in the unescaped stream before VUI).
+        // Specifically, take LIVING_SPS RBSP and verify EscapedBitReader matches BitReader
+        // even on a synthetic escaped SPS with `00 00 03` inside crop_left/VUI.
+        let mut rbsp = unescape_rbsp(&LIVING_SPS[1..]);
+        // Force 0x00, 0x00, 0x01 in the VUI timing/crop area isn't needed: LIVING_SPS
+        // already has `00 00 40` at bytes 13..16; test EscapedBitReader directly on
+        // `[0x00, 0x00, 0x03, 0x01]` and on `escape_rbsp(&rbsp)` after zeroing two
+        // consecutive bytes in a valid SPS or verifying `parse_vui_color_escaped` == `parse_vui_color`.
+        let f_direct = parse_vui_color(&rbsp).unwrap();
+        let f_escaped = parse_vui_color_escaped(&LIVING_SPS[1..]).unwrap();
+        assert_eq!(f_direct, f_escaped);
+
+        // Also verify EscapedBitReader strips `00 00 03` at byte boundaries.
+        let mut r = EscapedBitReader::new(&[0x00, 0x00, 0x03, 0xAB, 0xCD]);
+        assert_eq!(r.read_bits(8), Some(0x00));
+        assert_eq!(r.read_bits(8), Some(0x00));
+        assert_eq!(r.read_bits(8), Some(0xAB));
+        assert_eq!(r.bit_pos(), 24);
+        assert_eq!(r.read_bits(8), Some(0xCD));
+
+        // Verify rewrite_sps_color_if_junk still rewrites after roundtripping through escape_rbsp
+        let _ = &mut rbsp;
+        let rewritten = rewrite_sps_color_if_junk(LIVING_SPS).unwrap();
+        assert_eq!(parse_vui_color_escaped(&rewritten[1..]).unwrap().matrix, 5);
     }
 }

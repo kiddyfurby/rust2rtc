@@ -5,7 +5,7 @@ use crate::core::MediaKind;
 use crate::streams::Stream;
 use anyhow::Result;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use std::net::IpAddr;
 use std::sync::Arc;
 use tracing::debug;
@@ -287,19 +287,35 @@ fn forward_webrtc_payload_inner(
         let nalu_type = (payload[0] >> 1) & 0x3F;
         if nalu_type == 48 {
             let mut offset = 2;
-            let mut sub_nals = Vec::new();
+            let mut stack_nals = [(0usize, 0usize); 16];
+            let mut stack_len = 0usize;
+            let mut overflow_nals: Option<Vec<(usize, usize)>> = None;
             while offset + 2 <= payload_len {
                 let size = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
                 offset += 2;
                 if size > 0 && offset + size <= payload_len {
-                    sub_nals.push((payload_offset + offset, size));
+                    let entry = (payload_offset + offset, size);
+                    if let Some(ref mut vec) = overflow_nals {
+                        vec.push(entry);
+                    } else if stack_len < stack_nals.len() {
+                        stack_nals[stack_len] = entry;
+                        stack_len += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(24);
+                        vec.extend_from_slice(&stack_nals);
+                        vec.push(entry);
+                        overflow_nals = Some(vec);
+                    }
                     offset += size;
                 } else {
                     break;
                 }
             }
-            let total = sub_nals.len();
-            for (i, (sub_off, sub_len)) in sub_nals.into_iter().enumerate() {
+            let sub_slice: &[(usize, usize)] = overflow_nals
+                .as_deref()
+                .unwrap_or(&stack_nals[..stack_len]);
+            let total = sub_slice.len();
+            for (i, &(sub_off, sub_len)) in sub_slice.iter().enumerate() {
                 let sub_payload = &raw_packet[sub_off..sub_off + sub_len];
                 let sub_type = (sub_payload[0] >> 1) & 0x3F;
                 let is_ps_or_sei = matches!(sub_type, 32 | 33 | 34 | 39 | 40);
@@ -330,35 +346,67 @@ fn forward_webrtc_payload_inner(
             // STAP-A: may aggregate an SPS sub-NAL. If one needs a rewrite,
             // repacketize the whole STAP-A into single NAL unit packets.
             let mut offset = 1;
-            let mut sub_nals = Vec::new();
+            let mut stack_nals = [(0usize, 0usize); 16];
+            let mut stack_len = 0usize;
+            let mut overflow_nals: Option<Vec<(usize, usize)>> = None;
             while offset + 2 <= payload_len {
                 let size = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
                 offset += 2;
                 if size > 0 && offset + size <= payload_len {
-                    sub_nals.push((payload_offset + offset, size));
+                    let entry = (payload_offset + offset, size);
+                    if let Some(ref mut vec) = overflow_nals {
+                        vec.push(entry);
+                    } else if stack_len < stack_nals.len() {
+                        stack_nals[stack_len] = entry;
+                        stack_len += 1;
+                    } else {
+                        let mut vec = Vec::with_capacity(24);
+                        vec.extend_from_slice(&stack_nals);
+                        vec.push(entry);
+                        overflow_nals = Some(vec);
+                    }
                     offset += size;
                 } else {
                     break;
                 }
             }
-            let needs_rewrite = sub_nals.iter().any(|&(off, len)| {
-                (raw_packet[off] & 0x1F) == 7
-                    && sps_vui::rewrite_sps_color_if_junk(&raw_packet[off..off + len]).is_some()
-            });
-            if needs_rewrite {
-                let total = sub_nals.len();
-                for (i, (sub_off, sub_len)) in sub_nals.into_iter().enumerate() {
-                    let sub = &raw_packet[sub_off..sub_off + sub_len];
-                    let sub_marker = marker && i == total - 1;
-                    if (sub[0] & 0x1F) == 7 {
-                        if let Some(rewritten) = sps_vui::rewrite_sps_color_if_junk(sub) {
-                            if !emit(Bytes::from(rewritten), sub_marker) {
-                                return false;
-                            }
-                            continue;
-                        }
+            let sub_slice: &[(usize, usize)] = overflow_nals
+                .as_deref()
+                .unwrap_or(&stack_nals[..stack_len]);
+            let mut stack_rewrites: [Option<Vec<u8>>; 16] = Default::default();
+            let mut overflow_rewrites: Option<Vec<Option<Vec<u8>>>> = None;
+            let mut needs_rewrite = false;
+            for (i, &(off, len)) in sub_slice.iter().enumerate() {
+                let rw = if (raw_packet[off] & 0x1F) == 7 {
+                    let r = sps_vui::rewrite_sps_color_if_junk(&raw_packet[off..off + len]);
+                    if r.is_some() {
+                        needs_rewrite = true;
                     }
-                    if !emit(raw_packet.slice(sub_off..sub_off + sub_len), sub_marker) {
+                    r
+                } else {
+                    None
+                };
+                if overflow_nals.is_some() {
+                    let vec = overflow_rewrites.get_or_insert_with(|| Vec::with_capacity(sub_slice.len()));
+                    vec.push(rw);
+                } else {
+                    stack_rewrites[i] = rw;
+                }
+            }
+            if needs_rewrite {
+                let total = sub_slice.len();
+                for (i, &(sub_off, sub_len)) in sub_slice.iter().enumerate() {
+                    let sub_marker = marker && i == total - 1;
+                    let rw_opt = if let Some(ref mut vec) = overflow_rewrites {
+                        vec[i].take()
+                    } else {
+                        stack_rewrites[i].take()
+                    };
+                    if let Some(rewritten) = rw_opt {
+                        if !emit(Bytes::from(rewritten), sub_marker) {
+                            return false;
+                        }
+                    } else if !emit(raw_packet.slice(sub_off..sub_off + sub_len), sub_marker) {
                         return false;
                     }
                 }
@@ -386,10 +434,10 @@ fn forward_webrtc_payload_inner(
 
             let data = &payload[2..];
             let chunk_size = max_chunk.saturating_sub(2).max(1);
-            let chunks: Vec<_> = data.chunks(chunk_size).collect();
-            let total = chunks.len();
+            let total = data.len().div_ceil(chunk_size);
+            let mut out_buf = BytesMut::with_capacity(total * 2 + data.len());
 
-            for (idx, chunk) in chunks.into_iter().enumerate() {
+            for (idx, chunk) in data.chunks(chunk_size).enumerate() {
                 let is_first = idx == 0;
                 let is_last = idx == total - 1;
                 let chunk_s = if is_first { s_bit } else { false };
@@ -398,11 +446,10 @@ fn forward_webrtc_payload_inner(
                     | (if chunk_e { 0x40 } else { 0 })
                     | r_and_type;
 
-                let mut out = Vec::with_capacity(2 + chunk.len());
-                out.push(indicator);
-                out.push(new_fu);
-                out.extend_from_slice(chunk);
-                if !emit(Bytes::from(out), is_last && marker) {
+                out_buf.put_u8(indicator);
+                out_buf.put_u8(new_fu);
+                out_buf.extend_from_slice(chunk);
+                if !emit(out_buf.split().freeze(), is_last && marker) {
                     return false;
                 }
             }
@@ -415,6 +462,7 @@ fn forward_webrtc_payload_inner(
             let data = &payload[1..];
             let chunk_size = max_chunk.saturating_sub(2).max(1);
             let total = data.len().div_ceil(chunk_size);
+            let mut out_buf = BytesMut::with_capacity(total * 2 + data.len());
 
             for (idx, chunk) in data.chunks(chunk_size).enumerate() {
                 let is_first = idx == 0;
@@ -423,11 +471,10 @@ fn forward_webrtc_payload_inner(
                     | (if is_last { 0x40 } else { 0 })
                     | nal_type;
 
-                let mut out = Vec::with_capacity(2 + chunk.len());
-                out.push(indicator);
-                out.push(new_fu);
-                out.extend_from_slice(chunk);
-                if !emit(Bytes::from(out), is_last && marker) {
+                out_buf.put_u8(indicator);
+                out_buf.put_u8(new_fu);
+                out_buf.extend_from_slice(chunk);
+                if !emit(out_buf.split().freeze(), is_last && marker) {
                     return false;
                 }
             }
@@ -449,6 +496,7 @@ fn forward_webrtc_payload_inner(
             let data = &payload[3..];
             let chunk_size = max_chunk.saturating_sub(3).max(1);
             let total = data.len().div_ceil(chunk_size);
+            let mut out_buf = BytesMut::with_capacity(total * 3 + data.len());
 
             for (idx, chunk) in data.chunks(chunk_size).enumerate() {
                 let is_first = idx == 0;
@@ -459,12 +507,11 @@ fn forward_webrtc_payload_inner(
                     | (if chunk_e { 0x40 } else { 0 })
                     | fu_type;
 
-                let mut out = Vec::with_capacity(3 + chunk.len());
-                out.push(h0);
-                out.push(h1);
-                out.push(new_fu);
-                out.extend_from_slice(chunk);
-                if !emit(Bytes::from(out), is_last && marker) {
+                out_buf.put_u8(h0);
+                out_buf.put_u8(h1);
+                out_buf.put_u8(new_fu);
+                out_buf.extend_from_slice(chunk);
+                if !emit(out_buf.split().freeze(), is_last && marker) {
                     return false;
                 }
             }
@@ -479,6 +526,7 @@ fn forward_webrtc_payload_inner(
             let data = &payload[2..];
             let chunk_size = max_chunk.saturating_sub(3).max(1);
             let total = data.len().div_ceil(chunk_size);
+            let mut out_buf = BytesMut::with_capacity(total * 3 + data.len());
 
             for (idx, chunk) in data.chunks(chunk_size).enumerate() {
                 let is_first = idx == 0;
@@ -487,12 +535,11 @@ fn forward_webrtc_payload_inner(
                     | (if is_last { 0x40 } else { 0 })
                     | nal_type;
 
-                let mut out = Vec::with_capacity(3 + chunk.len());
-                out.push(fu_h0);
-                out.push(fu_h1);
-                out.push(new_fu);
-                out.extend_from_slice(chunk);
-                if !emit(Bytes::from(out), is_last && marker) {
+                out_buf.put_u8(fu_h0);
+                out_buf.put_u8(fu_h1);
+                out_buf.put_u8(new_fu);
+                out_buf.extend_from_slice(chunk);
+                if !emit(out_buf.split().freeze(), is_last && marker) {
                     return false;
                 }
             }

@@ -21,7 +21,6 @@ pub struct RustRtcSession {
     pub video_source: Option<SampleStreamSource>,
     pub audio_source: Option<SampleStreamSource>,
     pub close_tx: tokio::sync::broadcast::Sender<()>,
-    pub connected_tx: tokio::sync::broadcast::Sender<()>,
     pub negotiated_video_pt: u8,
     pub negotiated_audio_pt: u8,
     pub audio_clock_rate: u32,
@@ -180,22 +179,17 @@ impl RustRtcSession {
 
         let session_id = uuid::Uuid::new_v4().to_string();
         let (close_tx, _) = tokio::sync::broadcast::channel::<()>(1);
-        let (connected_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
         // Monitor PeerConnectionState changes
         {
             let mut state_rx = pc.subscribe_peer_state();
             let sid = session_id.clone();
             let close_tx_clone = close_tx.clone();
-            let connected_tx_clone = connected_tx.clone();
             tokio::spawn(async move {
                 loop {
                     let state = *state_rx.borrow_and_update();
                     debug!(session = %sid, state = ?state, "rustrtc peer connection state changed");
                     match state {
-                        rustrtc::PeerConnectionState::Connected => {
-                            let _ = connected_tx_clone.send(());
-                        }
                         rustrtc::PeerConnectionState::Disconnected
                         | rustrtc::PeerConnectionState::Failed
                         | rustrtc::PeerConnectionState::Closed => {
@@ -312,7 +306,7 @@ impl RustRtcSession {
                             let s = Arc::clone(&s_clone);
                             let mut bc_close_rx = close_tx_for_bc.subscribe();
                             tokio::spawn(async move {
-                                if let Ok(Some(_)) = s.start_backchannel().await {
+                                if let Ok(Some(bc_session)) = s.start_backchannel().await {
                                     tracing::info!(stream = %s.name, "rustrtc incoming backchannel audio track established");
                                     let mut decoder = match crate::audio::OpusToG711Decoder::new() {
                                         Ok(d) => d,
@@ -341,7 +335,7 @@ impl RustRtcSession {
                                                     };
                                                     if let Ok(g711) = g711_res {
                                                         if !g711.is_empty() {
-                                                            let _ = s.send_backchannel_audio(g711, true).await;
+                                                            let _ = bc_session.send_audio(g711, true).await;
                                                         }
                                                     }
                                                 }
@@ -366,7 +360,6 @@ impl RustRtcSession {
                 video_source: video_source_opt,
                 audio_source: audio_source_opt,
                 close_tx,
-                connected_tx,
                 negotiated_video_pt,
                 negotiated_audio_pt,
                 audio_clock_rate,
@@ -390,8 +383,8 @@ impl RustRtcSession {
         // 1. Video forwarder
         if let Some(v_source) = self.video_source.clone() {
             let s_clone = Arc::clone(&stream);
+            let pc = Arc::clone(&self.pc);
             let mut close_rx = self.close_tx.subscribe();
-            let mut connected_rx = self.connected_tx.subscribe();
             tracing::info!(
                 stream = %stream.name,
                 pt = actual_video_pt,
@@ -407,17 +400,33 @@ impl RustRtcSession {
                 };
 
                 let mut rx = video_track.subscribe();
+                let mut state_rx = pc.subscribe_peer_state();
+
+                // Wait until ICE/DTLS is connected before replaying the cached GOP so we
+                // neither drop packets pre-DTLS nor push the GOP twice.
+                while *state_rx.borrow_and_update() != rustrtc::PeerConnectionState::Connected {
+                    tokio::select! {
+                        _ = close_rx.recv() => return,
+                        res = state_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                while rx.try_recv().is_ok() {}
+
                 let mut sent_first_keyframe = false;
                 let mut last_was_param_set = false;
                 let mut last_keyframe_ts: Option<u32> = None;
-                let mut connected_fired = false;
 
                 let cached_gop = video_track.get_gop_packets();
                 if !cached_gop.is_empty() {
                     tracing::info!(
                         stream = %s_clone.name,
                         packets = cached_gop.len(),
-                        "Replaying cached GOP for instant WebRTC startup"
+                        "Replaying cached GOP on WebRTC PeerConnection connected"
                     );
                     for pkt in &cached_gop {
                         if !forward_packet_to_webrtc(&v_source, pkt, actual_video_pt, is_hevc, max_payload_size) {
@@ -425,36 +434,12 @@ impl RustRtcSession {
                         }
                     }
                     sent_first_keyframe = true;
+                    last_keyframe_ts = cached_gop.last().map(|p| p.timestamp);
                 }
 
                 loop {
                     let packet = tokio::select! {
                         _ = close_rx.recv() => break,
-                        Ok(()) = connected_rx.recv(), if !connected_fired => {
-                            connected_fired = true;
-                            while rx.try_recv().is_ok() {}
-                            let cached_gop = video_track.get_gop_packets();
-                            if !cached_gop.is_empty() {
-                                tracing::info!(
-                                    stream = %s_clone.name,
-                                    packets = cached_gop.len(),
-                                    "Replaying cached GOP on WebRTC PeerConnection connected"
-                                );
-                                for pkt in &cached_gop {
-                                    if !forward_packet_to_webrtc(&v_source, pkt, actual_video_pt, is_hevc, max_payload_size) {
-                                        return;
-                                    }
-                                }
-                                sent_first_keyframe = true;
-                                last_was_param_set = false;
-                                last_keyframe_ts = cached_gop.last().map(|p| p.timestamp);
-                            } else {
-                                sent_first_keyframe = false;
-                                last_was_param_set = false;
-                                last_keyframe_ts = None;
-                            }
-                            continue;
-                        }
                         res = rx.recv() => match res {
                             Ok(pkt) => pkt,
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -492,23 +477,15 @@ impl RustRtcSession {
                         if !last_was_param_set {
                             let ps_pkts = video_track.get_param_sets();
                             for ps_pkt in &ps_pkts {
-                                if ps_pkt.payload_offset + ps_pkt.payload_len <= ps_pkt.raw.len() && ps_pkt.payload_len > 0 {
-                                    let ps_frame = rustrtc::media::frame::VideoFrame {
-                                        rtp_timestamp: packet.timestamp,
-                                        width: 0,
-                                        height: 0,
-                                        format: rustrtc::media::VideoPixelFormat::Unspecified,
-                                        rotation_deg: 0,
-                                        is_last_packet: false,
-                                        data: ps_pkt.raw.slice(ps_pkt.payload_offset..ps_pkt.payload_offset + ps_pkt.payload_len),
-                                        header_extension: None,
-                                        csrcs: vec![],
-                                        sequence_number: None,
-                                        payload_type: Some(actual_video_pt),
-                                        source_addr: None,
-                                        raw_packet: None,
-                                    };
-                                    let _ = v_source.send_video(ps_frame);
+                                if !forward_packet_to_webrtc_with_ts(
+                                    &v_source,
+                                    ps_pkt,
+                                    packet.timestamp,
+                                    actual_video_pt,
+                                    is_hevc,
+                                    max_payload_size,
+                                ) {
+                                    return;
                                 }
                             }
                         }
@@ -589,6 +566,24 @@ fn forward_packet_to_webrtc(
     is_hevc: bool,
     max_payload_size: usize,
 ) -> bool {
+    forward_packet_to_webrtc_with_ts(
+        v_source,
+        packet,
+        packet.timestamp,
+        actual_video_pt,
+        is_hevc,
+        max_payload_size,
+    )
+}
+
+fn forward_packet_to_webrtc_with_ts(
+    v_source: &SampleStreamSource,
+    packet: &crate::core::RtpPacket,
+    rtp_timestamp: u32,
+    actual_video_pt: u8,
+    is_hevc: bool,
+    max_payload_size: usize,
+) -> bool {
     super::forward_webrtc_payload(
         is_hevc,
         &packet.raw,
@@ -598,7 +593,7 @@ fn forward_packet_to_webrtc(
         max_payload_size,
         |chunk_bytes, chunk_marker| {
             let v_frame = rustrtc::media::frame::VideoFrame {
-                rtp_timestamp: packet.timestamp,
+                rtp_timestamp,
                 width: 0,
                 height: 0,
                 format: rustrtc::media::VideoPixelFormat::Unspecified,
