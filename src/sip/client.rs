@@ -88,6 +88,7 @@ pub struct SipCameraAccount {
     current_extension: Mutex<String>,
     registered: AtomicBool,
     is_stopping: AtomicBool,
+    stop_notify: tokio::sync::Notify,
     cseq: AtomicU32,
     local_tag: String,
 }
@@ -127,6 +128,7 @@ impl SipCameraAccount {
             current_extension: Mutex::new(initial_ext),
             registered: AtomicBool::new(false),
             is_stopping: AtomicBool::new(false),
+            stop_notify: tokio::sync::Notify::new(),
             cseq: AtomicU32::new(1),
             local_tag,
         })
@@ -158,11 +160,12 @@ impl SipCameraAccount {
                 if let Err(e) = account.register().await {
                     warn!(stream = %account.config.stream_name, "SIP registration error: {}", e);
                 }
-                for _ in 0..120 {
-                    if account.is_stopping.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                if account.is_stopping.load(Ordering::Relaxed) {
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(120)) => {}
+                    _ = account.stop_notify.notified() => return,
                 }
             }
         });
@@ -284,6 +287,7 @@ impl SipCameraAccount {
     /// Unregister from the SIP registrar by sending a REGISTER with expires=0
     pub async fn unregister(&self) -> Result<()> {
         self.is_stopping.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_waiters();
         if !self.registered.load(Ordering::Relaxed) {
             return Ok(());
         }

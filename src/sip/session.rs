@@ -133,7 +133,8 @@ impl SipCallSession {
         );
 
         let mut tasks = Vec::new();
-        let audio_targets = Arc::new(Mutex::new((remote_audio_addr, alt_audio_addr)));
+        let (audio_targets_tx, audio_targets_rx) = tokio::sync::watch::channel((remote_audio_addr, alt_audio_addr));
+        let (bc_tx, bc_rx) = tokio::sync::watch::channel::<Option<Arc<crate::backchannel::BackchannelSession>>>(None);
 
         // Ensure stream producer and camera backchannel start in the background without blocking 200 OK
         let stream_init = Arc::clone(&stream);
@@ -147,16 +148,20 @@ impl SipCallSession {
         if stream.has_backchannel() {
             let stream_bc_init = Arc::clone(&stream);
             tasks.push(tokio::spawn(async move {
-                if let Err(e) = stream_bc_init.start_backchannel().await {
-                    warn!(stream = %stream_bc_init.name, "Could not start backchannel for stream: {}", e);
+                match stream_bc_init.start_backchannel().await {
+                    Ok(Some(session)) => {
+                        let _ = bc_tx.send(Some(session));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(stream = %stream_bc_init.name, "Could not start backchannel for stream: {}", e);
+                    }
                 }
             }));
         }
 
         // 1. Task: Receive audio from ESPHome/SIP peer -> Feed to camera backchannel & update Symmetric RTP target
-        let stream_bc = Arc::clone(&stream);
         let rx_audio_sock = Arc::clone(&audio_socket);
-        let rx_targets = Arc::clone(&audio_targets);
         let call_id_clone = call_id.clone();
         tasks.push(tokio::spawn(async move {
             let mut buf = [0u8; 2048];
@@ -167,25 +172,28 @@ impl SipCallSession {
                         let packet_bytes = Bytes::copy_from_slice(&buf[..len]);
                         if let Some(rtp) = RtpPacket::parse(packet_bytes) {
                             if !locked_symmetric {
-                                let mut t = rx_targets.lock().await;
-                                if t.0 != src_addr || t.1.is_some() {
+                                let cur = *audio_targets_tx.borrow();
+                                if cur.0 != src_addr || cur.1.is_some() {
                                     info!(
                                         call_id = %call_id_clone,
                                         peer_rtp = %src_addr,
                                         "Symmetric RTP locked onto peer audio address"
                                     );
-                                    *t = (src_addr, None);
+                                    let _ = audio_targets_tx.send((src_addr, None));
                                 }
                                 locked_symmetric = true;
                             }
-                            let payload = rtp.payload();
-                            if audio_codec_kind == AudioCodecKind::L16_16k {
-                                let g711_bytes = l16_16k_to_g711_8k(payload, false);
-                                let _ = stream_bc.send_backchannel_audio(Bytes::from(g711_bytes), true).await;
-                            } else {
-                                let is_pcmu = rtp.payload_type == 0;
-                                let payload_bytes = rtp.raw.slice(rtp.payload_offset..rtp.payload_offset + rtp.payload_len);
-                                let _ = stream_bc.send_backchannel_audio(payload_bytes, is_pcmu).await;
+                            let bc_opt = bc_rx.borrow().clone();
+                            if let Some(bc_session) = bc_opt {
+                                let payload = rtp.payload();
+                                if audio_codec_kind == AudioCodecKind::L16_16k {
+                                    let g711_bytes = l16_16k_to_g711_8k(payload, false);
+                                    let _ = bc_session.send_audio(Bytes::from(g711_bytes), true).await;
+                                } else {
+                                    let is_pcmu = rtp.payload_type == 0;
+                                    let payload_bytes = rtp.raw.slice(rtp.payload_offset..rtp.payload_offset + rtp.payload_len);
+                                    let _ = bc_session.send_audio(payload_bytes, is_pcmu).await;
+                                }
                             }
                         }
                     }
@@ -257,7 +265,6 @@ impl SipCallSession {
 
         // 2b. Task: Paced RTP transmitter to SIP peer (10ms for L16, 20ms for G.711)
         let tx_audio_sock = Arc::clone(&audio_socket);
-        let tx_targets = Arc::clone(&audio_targets);
         tasks.push(tokio::spawn(async move {
             let (frame_size, step, ptime_ms) = if audio_codec_kind == AudioCodecKind::L16_16k {
                 (320usize, 160u32, 10u64)
@@ -279,19 +286,28 @@ impl SipCallSession {
             loop {
                 ticker.tick().await;
 
-                {
+                let has_audio = {
                     let mut q = pcm_queue.lock().await;
                     if q.len() >= frame_size {
-                        for b in &mut frame_buf {
-                            *b = q.pop_front().unwrap();
+                        let (s1, s2) = q.as_slices();
+                        let n1 = s1.len().min(frame_size);
+                        frame_buf[..n1].copy_from_slice(&s1[..n1]);
+                        if n1 < frame_size {
+                            let rem = frame_size - n1;
+                            frame_buf[n1..].copy_from_slice(&s2[..rem]);
                         }
+                        q.drain(..frame_size);
+                        true
                     } else {
-                        frame_buf.fill(silence_byte);
+                        false
                     }
+                };
+                if !has_audio {
+                    frame_buf.fill(silence_byte);
                 }
 
                 let packets = repacker.push_payload(&frame_buf);
-                let (primary, alt) = *tx_targets.lock().await;
+                let (primary, alt) = *audio_targets_rx.borrow();
                 for pkt in packets {
                     if let Err(e) = tx_audio_sock.send_to(&pkt, primary).await {
                         debug!("Error forwarding audio to primary SIP peer {}: {}", primary, e);
@@ -324,9 +340,7 @@ impl SipCallSession {
 
             let stream_video = Arc::clone(&stream_video);
             let call_id_video = call_id.clone();
-            let video_targets = Arc::new(Mutex::new((remote_video, alt_video_addr)));
-            let tx_v_targets = Arc::clone(&video_targets);
-            let rx_v_targets = Arc::clone(&video_targets);
+            let (video_targets_tx, video_targets_rx) = tokio::sync::watch::channel((remote_video, alt_video_addr));
 
             // Listen for peer RTCP / video packets on video_socket to lock symmetric RTP
             let rx_video_sock = Arc::clone(&video_socket);
@@ -338,14 +352,14 @@ impl SipCallSession {
                     match rx_video_sock.recv_from(&mut buf).await {
                         Ok((_, src_addr)) => {
                             if !locked_symmetric {
-                                let mut t = rx_v_targets.lock().await;
-                                if t.0 != src_addr || t.1.is_some() {
+                                let cur = *video_targets_tx.borrow();
+                                if cur.0 != src_addr || cur.1.is_some() {
                                     info!(
                                         call_id = %call_id_vrx,
                                         peer_video_rtp = %src_addr,
                                         "Symmetric RTP locked onto peer video address"
                                     );
-                                    *t = (src_addr, None);
+                                    let _ = video_targets_tx.send((src_addr, None));
                                 }
                                 locked_symmetric = true;
                             }
@@ -359,7 +373,8 @@ impl SipCallSession {
                 VideoCodecKind::H264 => {
                     let ffmpeg_video = Arc::clone(&ffmpeg);
                     let transcode_child_clone = Arc::clone(&transcode_child);
-                    let tx_v_targets_fallback = Arc::clone(&tx_v_targets);
+                    let tx_v_targets_fallback = video_targets_rx.clone();
+                    let tx_v_targets = video_targets_rx;
                     let tx_video_sock = Arc::clone(&video_socket);
 
                     tasks.push(tokio::spawn(async move {
@@ -385,8 +400,8 @@ impl SipCallSession {
                                 .and_then(|f| crate::webrtc::extract_h264_sps_pps(f))
                                 .map(|(sps, pps)| crate::webrtc::build_h264_stap_a(&sps, &pps))
                                 .or_else(|| {
-                                    let ps = video_track.get_param_sets_data();
-                                    match (ps.h264_sps, ps.h264_pps) {
+                                    let (sps, pps) = video_track.get_h264_sps_pps();
+                                    match (sps, pps) {
                                         (Some(sps), Some(pps)) => Some(crate::webrtc::build_h264_stap_a(&sps, &pps)),
                                         _ => None,
                                     }
@@ -450,7 +465,7 @@ impl SipCallSession {
                                         stap_rtp.extend_from_slice(&out_ssrc.to_be_bytes());
                                         stap_rtp.extend_from_slice(ps_bytes);
 
-                                        let (primary, alt) = *tx_v_targets.lock().await;
+                                        let (primary, alt) = *tx_v_targets.borrow();
                                         let _ = video_socket.send_to(&stap_rtp, primary).await;
                                         if let Some(alt_addr) = alt
                                             && alt_addr != primary {
@@ -489,7 +504,7 @@ impl SipCallSession {
                                     &heap_fallback
                                 };
 
-                                let (primary, alt) = *tx_v_targets.lock().await;
+                                let (primary, alt) = *tx_v_targets.borrow();
                                 if let Err(e) = video_socket.send_to(to_send, primary).await {
                                     debug!("Error forwarding video to SIP peer: {}", e);
                                     break;
@@ -509,7 +524,7 @@ impl SipCallSession {
                                 }
                             }
                         } else {
-                            let (primary_target, _) = *tx_v_targets_fallback.lock().await;
+                            let (primary_target, _) = *tx_v_targets_fallback.borrow();
                             info!(
                                 call_id = %call_id_video,
                                 stream = %stream_video.name,
@@ -575,7 +590,7 @@ impl SipCallSession {
                             loop {
                                 match internal_sock.recv_from(&mut buf).await {
                                     Ok((len, _)) => {
-                                        let (primary, alt) = *tx_v_targets_fallback.lock().await;
+                                        let (primary, alt) = *tx_v_targets_fallback.borrow();
                                         let packet = &buf[..len];
                                         if let Err(e) = tx_video_sock.send_to(packet, primary).await {
                                             debug!("Error forwarding transcoded H.264 video to SIP peer: {}", e);
@@ -604,6 +619,7 @@ impl SipCallSession {
                 VideoCodecKind::Jpeg => {
                     let ffmpeg_video = Arc::clone(&ffmpeg);
                     let transcode_child_clone = Arc::clone(&transcode_child);
+                    let tx_v_targets = video_targets_rx;
 
                     tasks.push(tokio::spawn(async move {
                         // Wait for stream producer to be established
@@ -679,8 +695,8 @@ impl SipCallSession {
                             *guard = Some(child);
                         }
 
-                        let mut stream_buf = BytesMut::with_capacity(65536);
-                        let mut chunk = [0u8; 8192];
+                        let mut stream_buf = BytesMut::with_capacity(131072);
+                        let mut rtp_bufs: Vec<Vec<u8>> = Vec::with_capacity(32);
                         let mut pkt_count = 0u64;
                         let mut out_seq: u16 = (uuid::Uuid::new_v4().as_u128() & 0xFFFF) as u16;
                         let out_ssrc = 0x52544302u32;
@@ -692,19 +708,17 @@ impl SipCallSession {
                         let mut scan_pos = 0usize;
 
                         loop {
-                            let n = match stdout.read(&mut chunk).await {
+                            match stdout.read_buf(&mut stream_buf).await {
                                 Ok(0) => {
                                     debug!(call_id = %call_id_video, "FFmpeg stdout reached EOF");
                                     break;
                                 }
-                                Ok(n) => n,
+                                Ok(_) => {}
                                 Err(e) => {
                                     debug!(call_id = %call_id_video, "Error reading from FFmpeg stdout: {}", e);
                                     break;
                                 }
-                            };
-
-                            stream_buf.extend_from_slice(&chunk[..n]);
+                            }
 
                             // Extract complete frames. If backlog has accumulated, drop stale frames and keep only the latest live frame
                             let mut latest_frame: Option<Bytes> = None;
@@ -756,22 +770,23 @@ impl SipCallSession {
                                 next_frame_time = tokio::time::Instant::now() + Duration::from_millis(66);
 
                                 let timestamp = base_timestamp.wrapping_add((start_time.elapsed().as_micros() * 9 / 100) as u32);
-                                if let Some(packets) = crate::sip::rfc2435::packetize_jpeg_rtp(
+                                if let Some(frame_pkts) = crate::sip::rfc2435::packetize_jpeg_rtp_into(
                                     &jpeg_frame,
                                     &mut out_seq,
                                     timestamp,
                                     out_ssrc,
                                     1200,
+                                    &mut rtp_bufs,
                                 ) {
-                                    let (primary, alt) = *tx_v_targets.lock().await;
-                                    for pkt in packets {
-                                        if let Err(e) = video_socket.send_to(&pkt, primary).await {
+                                    let (primary, alt) = *tx_v_targets.borrow();
+                                    for pkt in &rtp_bufs[..frame_pkts] {
+                                        if let Err(e) = video_socket.send_to(pkt, primary).await {
                                             debug!("Error forwarding RFC 2435 JPEG RTP: {}", e);
                                             break;
                                         }
                                         if let Some(alt_addr) = alt
                                             && alt_addr != primary {
-                                                let _ = video_socket.send_to(&pkt, alt_addr).await;
+                                                let _ = video_socket.send_to(pkt, alt_addr).await;
                                             }
                                         pkt_count += 1;
                                     }

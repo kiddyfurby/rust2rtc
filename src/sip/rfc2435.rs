@@ -3,10 +3,13 @@
 //! Implements baseline JPEG parsing and RTP packetization (Payload Type 26)
 //! for ESPHome intercoms, touch panels (e.g. Waveshare P4), and SIP endpoints.
 
+static DEFAULT_QUANT: [u8; 64] = [16u8; 64];
+
 /// Parsed metadata from a baseline JPEG image for RFC 2435 packetization
 pub struct RtpJpegFrame<'a> {
     pub scan: &'a [u8],
-    pub quantizers: Vec<u8>,
+    pub quant_luma: &'a [u8],
+    pub quant_chroma: &'a [u8],
     pub width: u16,
     pub height: u16,
     pub jpeg_type: u8,
@@ -19,8 +22,8 @@ pub fn parse_jpeg_for_rtp(data: &[u8]) -> Option<RtpJpegFrame<'_>> {
         return None;
     }
 
-    let mut quant_luma: Option<Vec<u8>> = None;
-    let mut quant_chroma: Option<Vec<u8>> = None;
+    let mut quant_luma: Option<&[u8]> = None;
+    let mut quant_chroma: Option<&[u8]> = None;
     let mut width: u16 = 0;
     let mut height: u16 = 0;
     let mut jpeg_type: u8 = 1; // 1 = 4:2:0, 0 = 4:2:2
@@ -72,7 +75,7 @@ pub fn parse_jpeg_for_rtp(data: &[u8]) -> Option<RtpJpegFrame<'_>> {
                     let table_id = desc & 0x0F;
                     off += 1;
                     if precision == 0 && off + 64 <= seg.len() {
-                        let table = seg[off..off + 64].to_vec();
+                        let table = &seg[off..off + 64];
                         if table_id == 0 {
                             quant_luma = Some(table);
                         } else if table_id == 1 {
@@ -122,15 +125,13 @@ pub fn parse_jpeg_for_rtp(data: &[u8]) -> Option<RtpJpegFrame<'_>> {
         return None;
     }
 
-    let luma = quant_luma.unwrap_or_else(|| vec![16u8; 64]);
-    let chroma = quant_chroma.unwrap_or_else(|| luma.clone());
-    let mut quantizers = Vec::with_capacity(128);
-    quantizers.extend_from_slice(&luma);
-    quantizers.extend_from_slice(&chroma);
+    let luma = quant_luma.unwrap_or(&DEFAULT_QUANT);
+    let chroma = quant_chroma.unwrap_or(luma);
 
     Some(RtpJpegFrame {
         scan: &data[scan_start_idx..scan_end_idx],
-        quantizers,
+        quant_luma: luma,
+        quant_chroma: chroma,
         width,
         height,
         jpeg_type,
@@ -138,30 +139,34 @@ pub fn parse_jpeg_for_rtp(data: &[u8]) -> Option<RtpJpegFrame<'_>> {
     })
 }
 
-/// Packetize a baseline JPEG into RFC 2435 RTP packets
-pub fn packetize_jpeg_rtp(
+/// Packetize a baseline JPEG into RFC 2435 RTP packets, reusing caller-owned buffers.
+/// Returns `Some(packet_count)` on success.
+pub fn packetize_jpeg_rtp_into(
     jpeg_data: &[u8],
     seq: &mut u16,
     timestamp: u32,
     ssrc: u32,
     max_payload: usize,
-) -> Option<Vec<Vec<u8>>> {
+    packet_bufs: &mut Vec<Vec<u8>>,
+) -> Option<usize> {
     let frame = parse_jpeg_for_rtp(jpeg_data)?;
     let width_blocks = frame.width.div_ceil(8).min(255) as u8;
     let height_blocks = frame.height.div_ceil(8).min(255) as u8;
 
-    let mut packets = Vec::new();
+    let mut count = 0usize;
     let mut offset: usize = 0;
     let total_scan = frame.scan.len();
 
     while offset < total_scan {
         let first = offset == 0;
-        let mut rtp_packet = Vec::with_capacity(12 + max_payload);
+        if count >= packet_bufs.len() {
+            packet_bufs.push(Vec::with_capacity(12 + max_payload));
+        }
+        let rtp_packet = &mut packet_bufs[count];
+        rtp_packet.clear();
 
         // 1. RTP Header (12 bytes)
-        // V=2, P=0, X=0, CC=0 -> 0x80
         rtp_packet.push(0x80);
-        // Byte 1: Marker bit set later, Payload Type = 26 (JPEG)
         let pt_byte_idx = rtp_packet.len();
         rtp_packet.push(26);
         rtp_packet.extend_from_slice(&seq.to_be_bytes());
@@ -188,10 +193,12 @@ pub fn packetize_jpeg_rtp(
 
         // 4. Quantization Table Header (4 bytes + Q table bytes, only if offset == 0)
         if first {
+            let q_len = (frame.quant_luma.len() + frame.quant_chroma.len()) as u16;
             rtp_packet.push(0); // MBZ
             rtp_packet.push(0); // Precision = 8-bit
-            rtp_packet.extend_from_slice(&(frame.quantizers.len() as u16).to_be_bytes());
-            rtp_packet.extend_from_slice(&frame.quantizers);
+            rtp_packet.extend_from_slice(&q_len.to_be_bytes());
+            rtp_packet.extend_from_slice(frame.quant_luma);
+            rtp_packet.extend_from_slice(frame.quant_chroma);
         }
 
         // 5. Entropy scan chunk
@@ -206,14 +213,27 @@ pub fn packetize_jpeg_rtp(
 
         let is_last = end == total_scan;
         if is_last {
-            // Set marker bit (bit 7 of byte 1)
             rtp_packet[pt_byte_idx] |= 0x80;
         }
 
-        packets.push(rtp_packet);
+        count += 1;
         offset = end;
     }
 
+    Some(count)
+}
+
+/// Packetize a baseline JPEG into RFC 2435 RTP packets
+pub fn packetize_jpeg_rtp(
+    jpeg_data: &[u8],
+    seq: &mut u16,
+    timestamp: u32,
+    ssrc: u32,
+    max_payload: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let mut packets = Vec::new();
+    let count = packetize_jpeg_rtp_into(jpeg_data, seq, timestamp, ssrc, max_payload, &mut packets)?;
+    packets.truncate(count);
     Some(packets)
 }
 
