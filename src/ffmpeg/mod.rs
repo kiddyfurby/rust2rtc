@@ -9,6 +9,7 @@ use tokio::process::{Child, Command};
 use tracing::{debug, info};
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone)]
 pub struct FfmpegManager {
@@ -16,6 +17,7 @@ pub struct FfmpegManager {
     global_args: String,
     pub hardware: Option<String>,
     pub templates: HashMap<String, String>,
+    cached_version: Arc<OnceLock<String>>,
 }
 
 impl FfmpegManager {
@@ -30,6 +32,7 @@ impl FfmpegManager {
             global_args,
             hardware,
             templates,
+            cached_version: Arc::new(OnceLock::new()),
         }
     }
 
@@ -117,8 +120,12 @@ impl FfmpegManager {
         ]
     }
 
-    /// Check if FFmpeg is available and return version info
+    /// Check if FFmpeg is available and return cached version info
     pub async fn check_version(&self) -> Result<String> {
+        if let Some(cached) = self.cached_version.get() {
+            return Ok(cached.clone());
+        }
+
         let output = Command::new(&self.bin)
             .arg("-version")
             .output()
@@ -130,8 +137,9 @@ impl FfmpegManager {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let first_line = stdout.lines().next().unwrap_or("FFmpeg (unknown version)");
-        Ok(first_line.to_string())
+        let first_line = stdout.lines().next().unwrap_or("FFmpeg (unknown version)").to_string();
+        let _ = self.cached_version.set(first_line.clone());
+        Ok(first_line)
     }
 
     /// Resolve an input URL or exec string into command line arguments
@@ -453,7 +461,7 @@ impl FfmpegManager {
         cmd.args(["-i", &resolved, "-vframes", "1", "-f", "image2", "-c:v", "mjpeg", "-"]);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        cmd.stderr(Stdio::null());
 
         let mut child = cmd.spawn().with_context(|| "Failed to spawn snapshot FFmpeg")?;
         let mut stdout = child.stdout.take().context("No stdout")?;
@@ -491,20 +499,33 @@ impl FfmpegManager {
         cmd.args(["-i", "-", "-vframes", "1", "-f", "image2", "-c:v", "mjpeg", "-"]);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        cmd.stderr(Stdio::null());
 
         let mut child = cmd.spawn().with_context(|| "Failed to spawn snapshot FFmpeg stdin worker")?;
         let mut stdin = child.stdin.take().context("No stdin")?;
         let mut stdout = child.stdout.take().context("No stdout")?;
 
-        stdin.write_all(annex_b).await?;
-        drop(stdin);
-
         let mut buffer = Vec::new();
-        let read_res = tokio::time::timeout(tokio::time::Duration::from_secs(5), stdout.read_to_end(&mut buffer)).await;
-        if read_res.is_err() {
-            let _ = child.kill().await;
-            bail!("FFmpeg stdin snapshot timed out");
+        let io_res = tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+            let write_fut = async {
+                let r = stdin.write_all(annex_b).await;
+                drop(stdin);
+                r
+            };
+            let read_fut = stdout.read_to_end(&mut buffer);
+            tokio::join!(write_fut, read_fut)
+        })
+        .await;
+        match io_res {
+            Err(_) => {
+                let _ = child.kill().await;
+                bail!("FFmpeg stdin snapshot timed out");
+            }
+            Ok((_, Err(e))) => {
+                let _ = child.kill().await;
+                return Err(e.into());
+            }
+            Ok((_, Ok(_))) => {}
         }
         let status = child.wait().await?;
 
