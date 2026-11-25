@@ -1,11 +1,13 @@
 #![allow(dead_code)]
 
 use base64::Engine;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::broadcast;
+
+pub type H265ParamSetsTuple = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -245,6 +247,7 @@ pub struct Track {
     pub bytes_total: Arc<AtomicU64>,
     param_sets: RwLock<ParamSets>,
     gop_cache: RwLock<GopCache>,
+    gop_full: AtomicBool,
 }
 
 impl Track {
@@ -290,6 +293,7 @@ impl Track {
             bytes_total: Arc::new(AtomicU64::new(0)),
             param_sets: RwLock::new(param_sets),
             gop_cache: RwLock::new(GopCache::default()),
+            gop_full: AtomicBool::new(false),
         }
     }
 
@@ -305,9 +309,9 @@ impl Track {
                 self.inspect_and_cache_params(&packet);
             }
 
-            let mut gop = self.gop_cache.write().unwrap();
             let pkt_len = packet.raw.len();
             if is_keyframe {
+                let mut gop = self.gop_cache.write().unwrap();
                 // A keyframe may be split across multiple RTP packets (multi-slice
                 // IDR, each slice as its own type-5 NAL, or FU-A fragments). All
                 // packets of the same access unit share an RTP timestamp, so only
@@ -319,6 +323,7 @@ impl Track {
                 if is_new_access_unit {
                     gop.packets.clear();
                     gop.bytes = 0;
+                    self.gop_full.store(false, Ordering::Relaxed);
                     let ps = self.param_sets.read().unwrap();
                     for ps_pkt in &ps.rtp_packets {
                         // Align the param-set RTP timestamp with the keyframe. The cached
@@ -335,14 +340,19 @@ impl Track {
                 gop.bytes += pkt_len;
                 gop.packets.push(packet.clone());
                 gop.keyframe_end = gop.packets.len();
-            } else if !gop.packets.is_empty() {
-                if gop.packets.len() < Self::MAX_GOP_PACKETS && gop.bytes + pkt_len <= Self::MAX_GOP_BYTES {
-                    let in_keyframe = gop.keyframe_ts == Some(packet.timestamp)
-                        && gop.keyframe_end == gop.packets.len();
-                    gop.bytes += pkt_len;
-                    gop.packets.push(packet.clone());
-                    if in_keyframe {
-                        gop.keyframe_end = gop.packets.len();
+            } else if !self.gop_full.load(Ordering::Relaxed) {
+                let mut gop = self.gop_cache.write().unwrap();
+                if !gop.packets.is_empty() {
+                    if gop.packets.len() < Self::MAX_GOP_PACKETS && gop.bytes + pkt_len <= Self::MAX_GOP_BYTES {
+                        let in_keyframe = gop.keyframe_ts == Some(packet.timestamp)
+                            && gop.keyframe_end == gop.packets.len();
+                        gop.bytes += pkt_len;
+                        gop.packets.push(packet.clone());
+                        if in_keyframe {
+                            gop.keyframe_end = gop.packets.len();
+                        }
+                    } else {
+                        self.gop_full.store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -395,6 +405,7 @@ impl Track {
     }
 
     pub fn clear_gop_cache(&self) {
+        self.gop_full.store(false, Ordering::Relaxed);
         let mut gop = self.gop_cache.write().unwrap();
         gop.packets.clear();
         gop.packets.shrink_to_fit();
@@ -405,6 +416,16 @@ impl Track {
 
     pub fn get_param_sets_data(&self) -> ParamSets {
         self.param_sets.read().unwrap().clone()
+    }
+
+    pub fn get_h264_sps_pps(&self) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        let ps = self.param_sets.read().unwrap();
+        (ps.h264_sps.clone(), ps.h264_pps.clone())
+    }
+
+    pub fn get_h265_vps_sps_pps(&self) -> H265ParamSetsTuple {
+        let ps = self.param_sets.read().unwrap();
+        (ps.h265_vps.clone(), ps.h265_sps.clone(), ps.h265_pps.clone())
     }
 
     pub fn get_sprop(&self) -> Option<String> {
@@ -440,6 +461,21 @@ impl Track {
                     {
                         return;
                     }
+                    if nalu_type == 24 {
+                        let all_match = iter_h264_stap_a(payload).all(|nal| {
+                            if nal.is_empty() {
+                                return true;
+                            }
+                            match nal[0] & 0x1F {
+                                7 => ps.h264_sps.as_deref() == Some(nal),
+                                8 => ps.h264_pps.as_deref() == Some(nal),
+                                _ => true,
+                            }
+                        });
+                        if all_match {
+                            return;
+                        }
+                    }
                 } else {
                     let nalu_type = (payload[0] >> 1) & 0x3F;
                     if (nalu_type == 32 && ps.h265_vps.as_deref() == Some(payload))
@@ -447,6 +483,22 @@ impl Track {
                         || (nalu_type == 34 && ps.h265_pps.as_deref() == Some(payload))
                     {
                         return;
+                    }
+                    if nalu_type == 48 {
+                        let all_match = iter_h265_ap(payload).all(|nal| {
+                            if nal.is_empty() {
+                                return true;
+                            }
+                            match (nal[0] >> 1) & 0x3F {
+                                32 => ps.h265_vps.as_deref() == Some(nal),
+                                33 => ps.h265_sps.as_deref() == Some(nal),
+                                34 => ps.h265_pps.as_deref() == Some(nal),
+                                _ => true,
+                            }
+                        });
+                        if all_match {
+                            return;
+                        }
                     }
                 }
             }
@@ -467,15 +519,14 @@ impl Track {
                     changed = true;
                 }
             } else if nalu_type == 24 {
-                let nals = unpack_h264_stap_a(payload);
-                for nal in nals {
+                for nal in iter_h264_stap_a(payload) {
                     if !nal.is_empty() {
                         let sub_type = nal[0] & 0x1F;
-                        if sub_type == 7 && ps.h264_sps.as_deref() != Some(nal.as_slice()) {
-                            ps.h264_sps = Some(nal);
+                        if sub_type == 7 && ps.h264_sps.as_deref() != Some(nal) {
+                            ps.h264_sps = Some(nal.to_vec());
                             changed = true;
-                        } else if sub_type == 8 && ps.h264_pps.as_deref() != Some(nal.as_slice()) {
-                            ps.h264_pps = Some(nal);
+                        } else if sub_type == 8 && ps.h264_pps.as_deref() != Some(nal) {
+                            ps.h264_pps = Some(nal.to_vec());
                             changed = true;
                         }
                     }
@@ -506,18 +557,17 @@ impl Track {
                     changed = true;
                 }
             } else if nalu_type == 48 {
-                let nals = unpack_h265_ap(payload);
-                for nal in nals {
+                for nal in iter_h265_ap(payload) {
                     if !nal.is_empty() {
                         let sub_type = (nal[0] >> 1) & 0x3F;
-                        if sub_type == 32 && ps.h265_vps.as_deref() != Some(nal.as_slice()) {
-                            ps.h265_vps = Some(nal);
+                        if sub_type == 32 && ps.h265_vps.as_deref() != Some(nal) {
+                            ps.h265_vps = Some(nal.to_vec());
                             changed = true;
-                        } else if sub_type == 33 && ps.h265_sps.as_deref() != Some(nal.as_slice()) {
-                            ps.h265_sps = Some(nal);
+                        } else if sub_type == 33 && ps.h265_sps.as_deref() != Some(nal) {
+                            ps.h265_sps = Some(nal.to_vec());
                             changed = true;
-                        } else if sub_type == 34 && ps.h265_pps.as_deref() != Some(nal.as_slice()) {
-                            ps.h265_pps = Some(nal);
+                        } else if sub_type == 34 && ps.h265_pps.as_deref() != Some(nal) {
+                            ps.h265_pps = Some(nal.to_vec());
                             changed = true;
                         }
                     }
@@ -542,23 +592,32 @@ impl Track {
     }
 }
 
-pub fn unpack_h264_stap_a(payload: &[u8]) -> Vec<Vec<u8>> {
-    let mut nals = Vec::new();
-    if payload.len() < 3 || (payload[0] & 0x1F) != 24 {
-        return nals;
-    }
-    let mut idx = 1;
-    while idx + 2 <= payload.len() {
+/// Zero-allocation iterator over NAL slices inside an H.264 STAP-A payload.
+pub fn iter_h264_stap_a(payload: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut idx = if payload.len() >= 3 && (payload[0] & 0x1F) == 24 {
+        1
+    } else {
+        payload.len()
+    };
+    std::iter::from_fn(move || {
+        if idx + 2 > payload.len() {
+            return None;
+        }
         let nlen = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
         idx += 2;
         if nlen > 0 && idx + nlen <= payload.len() {
-            nals.push(payload[idx..idx + nlen].to_vec());
+            let nal = &payload[idx..idx + nlen];
             idx += nlen;
+            Some(nal)
         } else {
-            break;
+            idx = payload.len();
+            None
         }
-    }
-    nals
+    })
+}
+
+pub fn unpack_h264_stap_a(payload: &[u8]) -> Vec<Vec<u8>> {
+    iter_h264_stap_a(payload).map(|s| s.to_vec()).collect()
 }
 
 pub fn extract_h264_sps_pps(fmtp: &str) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -636,23 +695,32 @@ pub fn build_h265_ap(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
     payload
 }
 
-pub fn unpack_h265_ap(payload: &[u8]) -> Vec<Vec<u8>> {
-    let mut nals = Vec::new();
-    if payload.len() < 4 || ((payload[0] >> 1) & 0x3F) != 48 {
-        return nals;
-    }
-    let mut idx = 2;
-    while idx + 2 <= payload.len() {
+/// Zero-allocation iterator over NAL slices inside an H.265 Aggregation Packet (AP).
+pub fn iter_h265_ap(payload: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut idx = if payload.len() >= 4 && ((payload[0] >> 1) & 0x3F) == 48 {
+        2
+    } else {
+        payload.len()
+    };
+    std::iter::from_fn(move || {
+        if idx + 2 > payload.len() {
+            return None;
+        }
         let nlen = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
         idx += 2;
         if nlen > 0 && idx + nlen <= payload.len() {
-            nals.push(payload[idx..idx + nlen].to_vec());
+            let nal = &payload[idx..idx + nlen];
             idx += nlen;
+            Some(nal)
         } else {
-            break;
+            idx = payload.len();
+            None
         }
-    }
-    nals
+    })
+}
+
+pub fn unpack_h265_ap(payload: &[u8]) -> Vec<Vec<u8>> {
+    iter_h265_ap(payload).map(|s| s.to_vec()).collect()
 }
 
 /// Return `ps_pkt` with its RTP timestamp rewritten to `timestamp`.
@@ -664,6 +732,15 @@ pub fn unpack_h265_ap(payload: &[u8]) -> Vec<Vec<u8>> {
 fn align_param_set_timestamp(ps_pkt: &RtpPacket, timestamp: u32) -> RtpPacket {
     if ps_pkt.timestamp == timestamp {
         return ps_pkt.clone();
+    }
+    if ps_pkt.raw.len() >= 12 {
+        let mut buf = BytesMut::from(&ps_pkt.raw[..]);
+        buf[4..8].copy_from_slice(&timestamp.to_be_bytes());
+        return RtpPacket {
+            timestamp,
+            raw: buf.freeze(),
+            ..ps_pkt.clone()
+        };
     }
     RtpPacket::create(
         ps_pkt.payload_type,
@@ -716,7 +793,7 @@ pub fn is_keyframe_or_param_set(is_hevc: bool, payload: &[u8]) -> (bool, bool) {
 pub fn rtp_packets_to_annex_b(is_hevc: bool, packets: &[RtpPacket]) -> Vec<u8> {
     let est_cap: usize = packets.iter().map(|p| p.payload_len + 4).sum();
     let mut annex_b = Vec::with_capacity(est_cap);
-    let mut fu_buf = Vec::with_capacity(65536);
+    let mut fu_start_offset: Option<usize> = None;
 
     for pkt in packets {
         let payload = pkt.payload();
@@ -727,14 +804,19 @@ pub fn rtp_packets_to_annex_b(is_hevc: bool, packets: &[RtpPacket]) -> Vec<u8> {
         if !is_hevc {
             let nal_type = payload[0] & 0x1F;
             if (1..=23).contains(&nal_type) {
+                if let Some(pos) = fu_start_offset.take() {
+                    annex_b.truncate(pos);
+                }
                 annex_b.extend_from_slice(&[0, 0, 0, 1]);
                 annex_b.extend_from_slice(payload);
             } else if nal_type == 24 {
-                let nals = unpack_h264_stap_a(payload);
-                for nal in nals {
+                if let Some(pos) = fu_start_offset.take() {
+                    annex_b.truncate(pos);
+                }
+                for nal in iter_h264_stap_a(payload) {
                     if !nal.is_empty() {
                         annex_b.extend_from_slice(&[0, 0, 0, 1]);
-                        annex_b.extend_from_slice(&nal);
+                        annex_b.extend_from_slice(nal);
                     }
                 }
             } else if nal_type == 28 && payload.len() >= 2 {
@@ -743,30 +825,39 @@ pub fn rtp_packets_to_annex_b(is_hevc: bool, packets: &[RtpPacket]) -> Vec<u8> {
                 let inner_type = payload[1] & 0x1F;
 
                 if s_bit {
-                    fu_buf.clear();
-                    fu_buf.push((payload[0] & 0xE0) | inner_type);
-                    fu_buf.extend_from_slice(&payload[2..]);
-                } else if !fu_buf.is_empty() {
-                    fu_buf.extend_from_slice(&payload[2..]);
-                }
-
-                if e_bit && !fu_buf.is_empty() {
+                    if let Some(pos) = fu_start_offset.take() {
+                        annex_b.truncate(pos);
+                    }
+                    let start = annex_b.len();
                     annex_b.extend_from_slice(&[0, 0, 0, 1]);
-                    annex_b.extend_from_slice(&fu_buf);
-                    fu_buf.clear();
+                    annex_b.push((payload[0] & 0xE0) | inner_type);
+                    annex_b.extend_from_slice(&payload[2..]);
+                    if !e_bit {
+                        fu_start_offset = Some(start);
+                    }
+                } else if fu_start_offset.is_some() {
+                    annex_b.extend_from_slice(&payload[2..]);
+                    if e_bit {
+                        fu_start_offset = None;
+                    }
                 }
             }
         } else {
             let nal_type = (payload[0] >> 1) & 0x3F;
             if nal_type < 48 {
+                if let Some(pos) = fu_start_offset.take() {
+                    annex_b.truncate(pos);
+                }
                 annex_b.extend_from_slice(&[0, 0, 0, 1]);
                 annex_b.extend_from_slice(payload);
             } else if nal_type == 48 {
-                let nals = unpack_h265_ap(payload);
-                for nal in nals {
+                if let Some(pos) = fu_start_offset.take() {
+                    annex_b.truncate(pos);
+                }
+                for nal in iter_h265_ap(payload) {
                     if !nal.is_empty() {
                         annex_b.extend_from_slice(&[0, 0, 0, 1]);
-                        annex_b.extend_from_slice(&nal);
+                        annex_b.extend_from_slice(nal);
                     }
                 }
             } else if nal_type == 49 && payload.len() >= 3 {
@@ -775,21 +866,29 @@ pub fn rtp_packets_to_annex_b(is_hevc: bool, packets: &[RtpPacket]) -> Vec<u8> {
                 let inner_type = payload[2] & 0x3F;
 
                 if s_bit {
-                    fu_buf.clear();
-                    fu_buf.push((payload[0] & 0x81) | (inner_type << 1));
-                    fu_buf.push(payload[1]);
-                    fu_buf.extend_from_slice(&payload[3..]);
-                } else if !fu_buf.is_empty() {
-                    fu_buf.extend_from_slice(&payload[3..]);
-                }
-
-                if e_bit && !fu_buf.is_empty() {
+                    if let Some(pos) = fu_start_offset.take() {
+                        annex_b.truncate(pos);
+                    }
+                    let start = annex_b.len();
                     annex_b.extend_from_slice(&[0, 0, 0, 1]);
-                    annex_b.extend_from_slice(&fu_buf);
-                    fu_buf.clear();
+                    annex_b.push((payload[0] & 0x81) | (inner_type << 1));
+                    annex_b.push(payload[1]);
+                    annex_b.extend_from_slice(&payload[3..]);
+                    if !e_bit {
+                        fu_start_offset = Some(start);
+                    }
+                } else if fu_start_offset.is_some() {
+                    annex_b.extend_from_slice(&payload[3..]);
+                    if e_bit {
+                        fu_start_offset = None;
+                    }
                 }
             }
         }
+    }
+
+    if let Some(pos) = fu_start_offset {
+        annex_b.truncate(pos);
     }
     annex_b
 }
@@ -986,5 +1085,34 @@ mod tests {
         // Next 500KB packet would exceed 2MB bound (MAX_GOP_BYTES) -> rejected from cache
         track.send(RtpPacket::create(96, 6, 6000, 0x1234, true, &huge_p));
         assert_eq!(track.get_gop_packets().len(), 5);
+    }
+
+    #[test]
+    fn test_iter_stap_a_and_ap() {
+        let sps = vec![0x67, 0x42, 0x00, 0x1f];
+        let pps = vec![0x68, 0xce, 0x38, 0x80];
+        let stap = build_h264_stap_a(&sps, &pps);
+        let slices: Vec<&[u8]> = iter_h264_stap_a(&stap).collect();
+        assert_eq!(slices, vec![sps.as_slice(), pps.as_slice()]);
+        assert_eq!(unpack_h264_stap_a(&stap), vec![sps.clone(), pps.clone()]);
+
+        let vps = vec![0x40, 0x01, 0x0c, 0x01];
+        let h265_sps = vec![0x42, 0x01, 0x01, 0x01];
+        let h265_pps = vec![0x44, 0x01, 0xc0, 0x73];
+        let ap = build_h265_ap(&vps, &h265_sps, &h265_pps);
+        let ap_slices: Vec<&[u8]> = iter_h265_ap(&ap).collect();
+        assert_eq!(ap_slices, vec![vps.as_slice(), h265_sps.as_slice(), h265_pps.as_slice()]);
+        assert_eq!(unpack_h265_ap(&ap), vec![vps, h265_sps, h265_pps]);
+    }
+
+    #[test]
+    fn test_rtp_packets_to_annex_b_fua_and_incomplete_rollback() {
+        // Complete FU-A IDR (S=1 then E=1) followed by an incomplete trailing FU-A (S=1 only)
+        let fu_start = RtpPacket::create(96, 1, 1000, 1, false, &[0x7C, 0x85, 0x11, 0x22]);
+        let fu_end = RtpPacket::create(96, 2, 1000, 1, true, &[0x7C, 0x45, 0x33, 0x44]);
+        let fu_dangling = RtpPacket::create(96, 3, 2000, 1, false, &[0x7C, 0x81, 0x99, 0x88]);
+
+        let annex_b = rtp_packets_to_annex_b(false, &[fu_start, fu_end, fu_dangling]);
+        assert_eq!(annex_b, vec![0, 0, 0, 1, 0x65, 0x11, 0x22, 0x33, 0x44]);
     }
 }
