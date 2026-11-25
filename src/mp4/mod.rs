@@ -47,6 +47,47 @@ impl BoxWriter {
         self.buf.push((flags & 0xFF) as u8);
         self.buf.extend_from_slice(payload);
     }
+
+    pub fn start_full_box(&mut self, name: &[u8; 4], version: u8, flags: u32) -> usize {
+        let pos = self.buf.len();
+        self.buf.extend_from_slice(&[0, 0, 0, 0]);
+        self.buf.extend_from_slice(name);
+        self.buf.push(version);
+        self.buf.push(((flags >> 16) & 0xFF) as u8);
+        self.buf.push(((flags >> 8) & 0xFF) as u8);
+        self.buf.push((flags & 0xFF) as u8);
+        pos
+    }
+
+    #[inline]
+    pub fn put_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    pub fn put_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    #[inline]
+    pub fn put_i16(&mut self, v: i16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    #[inline]
+    pub fn put_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    #[inline]
+    pub fn put_zeros(&mut self, count: usize) {
+        self.buf.resize(self.buf.len() + count, 0);
+    }
+
+    #[inline]
+    pub fn put_slice(&mut self, s: &[u8]) {
+        self.buf.extend_from_slice(s);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,110 +156,91 @@ pub enum VideoCodecConfig {
 }
 
 pub fn write_avc1_stsd(writer: &mut BoxWriter, sps: &[u8], pps: &[u8], width: u32, height: u32) {
-    let stsd_pos = writer.start_box(b"stsd");
-    writer.buf.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags 0
-    writer.buf.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    let stsd_pos = writer.start_full_box(b"stsd", 0, 0);
+    writer.put_u32(1); // entry_count = 1
 
     let avc1_pos = writer.start_box(b"avc1");
-    let mut avc1_hdr = Vec::with_capacity(70);
-    avc1_hdr.extend_from_slice(&[0u8; 6]); // reserved
-    avc1_hdr.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index = 1
-    avc1_hdr.extend_from_slice(&0u16.to_be_bytes()); // pre-defined
-    avc1_hdr.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    avc1_hdr.extend_from_slice(&[0u8; 12]); // pre-defined
-    avc1_hdr.extend_from_slice(&(width as u16).to_be_bytes()); // width
-    avc1_hdr.extend_from_slice(&(height as u16).to_be_bytes()); // height
-    avc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes()); // horizresolution 72 dpi
-    avc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes()); // vertresolution 72 dpi
-    avc1_hdr.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    avc1_hdr.extend_from_slice(&1u16.to_be_bytes()); // frame_count = 1
-    avc1_hdr.extend_from_slice(&[0u8; 32]); // compressorname (32 bytes)
-    avc1_hdr.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
-    avc1_hdr.extend_from_slice(&(-1i16).to_be_bytes()); // pre-defined = -1
-    writer.buf.extend_from_slice(&avc1_hdr);
+    writer.put_zeros(6); // reserved
+    writer.put_u16(1); // data_reference_index = 1
+    writer.put_zeros(16); // pre-defined + reserved + pre-defined(12)
+    writer.put_u16(width as u16);
+    writer.put_u16(height as u16);
+    writer.put_u32(0x00480000); // horizresolution 72 dpi
+    writer.put_u32(0x00480000); // vertresolution 72 dpi
+    writer.put_u32(0); // reserved
+    writer.put_u16(1); // frame_count = 1
+    writer.put_zeros(32); // compressorname (32 bytes)
+    writer.put_u16(0x0018); // depth = 24
+    writer.put_i16(-1); // pre-defined = -1
 
     let profile = if sps.len() > 1 { sps[1] } else { 0x64 };
     let compat = if sps.len() > 2 { sps[2] } else { 0x00 };
     let level = if sps.len() > 3 { sps[3] } else { 0x28 };
 
-    let mut avcc = Vec::with_capacity(32 + sps.len() + pps.len());
-    avcc.push(1); // configurationVersion = 1
-    avcc.push(profile); // AVCProfileIndication
-    avcc.push(compat); // profile_compatibility
-    avcc.push(level); // AVCLevelIndication
-    avcc.push(0xFF); // lengthSizeMinusOne = 3 (4 bytes length prefix)
-    avcc.push(0xE1); // numOfSequenceParameterSets = 1
-    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-    avcc.extend_from_slice(sps);
-    avcc.push(1); // numOfPictureParameterSets = 1
-    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-    avcc.extend_from_slice(pps);
-    writer.write_box(b"avcC", &avcc);
+    let avcc_pos = writer.start_box(b"avcC");
+    writer.put_u8(1); // configurationVersion = 1
+    writer.put_u8(profile);
+    writer.put_u8(compat);
+    writer.put_u8(level);
+    writer.put_u8(0xFF); // lengthSizeMinusOne = 3
+    writer.put_u8(0xE1); // numOfSequenceParameterSets = 1
+    writer.put_u16(sps.len() as u16);
+    writer.put_slice(sps);
+    writer.put_u8(1); // numOfPictureParameterSets = 1
+    writer.put_u16(pps.len() as u16);
+    writer.put_slice(pps);
+    writer.end_box(avcc_pos);
 
     writer.end_box(avc1_pos);
     writer.end_box(stsd_pos);
 }
 
 pub fn write_hvc1_stsd(writer: &mut BoxWriter, vps: &[u8], sps: &[u8], pps: &[u8], width: u32, height: u32) {
-    let stsd_pos = writer.start_box(b"stsd");
-    writer.buf.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags 0
-    writer.buf.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    let stsd_pos = writer.start_full_box(b"stsd", 0, 0);
+    writer.put_u32(1); // entry_count = 1
 
     let hvc1_pos = writer.start_box(b"hvc1");
-    let mut hvc1_hdr = Vec::with_capacity(70);
-    hvc1_hdr.extend_from_slice(&[0u8; 6]);
-    hvc1_hdr.extend_from_slice(&1u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&[0u8; 12]);
-    hvc1_hdr.extend_from_slice(&(width as u16).to_be_bytes());
-    hvc1_hdr.extend_from_slice(&(height as u16).to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0u32.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&1u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&[0u8; 32]);
-    hvc1_hdr.extend_from_slice(&0x0018u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&(-1i16).to_be_bytes());
-    writer.buf.extend_from_slice(&hvc1_hdr);
+    writer.put_zeros(6);
+    writer.put_u16(1);
+    writer.put_zeros(16);
+    writer.put_u16(width as u16);
+    writer.put_u16(height as u16);
+    writer.put_u32(0x00480000);
+    writer.put_u32(0x00480000);
+    writer.put_u32(0);
+    writer.put_u16(1);
+    writer.put_zeros(32);
+    writer.put_u16(0x0018);
+    writer.put_i16(-1);
 
     let sps_rbsp = unescape_rbsp(if sps.len() >= 2 { &sps[2..] } else { sps });
-    let mut hvcc = vec![0u8; 23];
-    hvcc[0] = 1;
+    let hvcc_pos = writer.start_box(b"hvcC");
+    writer.put_u8(1); // configurationVersion = 1
     if sps_rbsp.len() >= 13 {
-        hvcc[1..13].copy_from_slice(&sps_rbsp[1..13]);
+        writer.put_slice(&sps_rbsp[1..13]);
     } else {
-        hvcc[1] = 0x01;
-        hvcc[2] = 0x60;
-        hvcc[12] = 150;
+        writer.put_u8(0x01);
+        writer.put_u8(0x60);
+        writer.put_zeros(9);
+        writer.put_u8(150);
     }
-    hvcc[13] = 0xF0;
-    hvcc[14] = 0x00;
-    hvcc[15] = 0xFC;
-    hvcc[16] = 0xFD; // chroma 4:2:0
-    hvcc[17] = 0xF8;
-    hvcc[18] = 0xF8;
-    hvcc[19] = 0x00;
-    hvcc[20] = 0x00;
-    hvcc[21] = 0x0F;
-    hvcc[22] = 0x03;
+    writer.put_slice(&[0xF0, 0x00, 0xFC, 0xFD, 0xF8, 0xF8, 0x00, 0x00, 0x0F, 0x03]);
 
     for (nal_type, nalu) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
-        hvcc.push(0x80 | (nal_type & 0x3F));
-        hvcc.extend_from_slice(&1u16.to_be_bytes());
-        hvcc.extend_from_slice(&(nalu.len() as u16).to_be_bytes());
-        hvcc.extend_from_slice(nalu);
+        writer.put_u8(0x80 | (nal_type & 0x3F));
+        writer.put_u16(1);
+        writer.put_u16(nalu.len() as u16);
+        writer.put_slice(nalu);
     }
-    writer.write_box(b"hvcC", &hvcc);
+    writer.end_box(hvcc_pos);
 
     writer.end_box(hvc1_pos);
     writer.end_box(stsd_pos);
 }
 
 pub fn write_audio_stsd(writer: &mut BoxWriter, codec: &AudioCodecConfig) {
-    let stsd_pos = writer.start_box(b"stsd");
-    writer.buf.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags 0
-    writer.buf.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    let stsd_pos = writer.start_full_box(b"stsd", 0, 0);
+    writer.put_u32(1); // entry_count = 1
 
     match codec {
         AudioCodecConfig::Aac {
@@ -227,53 +249,42 @@ pub fn write_audio_stsd(writer: &mut BoxWriter, codec: &AudioCodecConfig) {
             config,
         } => {
             let mp4a_pos = writer.start_box(b"mp4a");
-            let mut mp4a_hdr = Vec::with_capacity(28);
-            mp4a_hdr.extend_from_slice(&[0u8; 6]); // reserved
-            mp4a_hdr.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index = 1
-            mp4a_hdr.extend_from_slice(&[0u8; 8]); // reserved
-            mp4a_hdr.extend_from_slice(&channels.to_be_bytes()); // channelcount
-            mp4a_hdr.extend_from_slice(&16u16.to_be_bytes()); // samplesize = 16
-            mp4a_hdr.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
-            mp4a_hdr.extend_from_slice(&0u16.to_be_bytes()); // reserved
-            mp4a_hdr.extend_from_slice(&(*sample_rate << 16).to_be_bytes()); // samplerate (16.16)
-            writer.buf.extend_from_slice(&mp4a_hdr);
+            writer.put_zeros(6); // reserved
+            writer.put_u16(1); // data_reference_index = 1
+            writer.put_zeros(8); // reserved
+            writer.put_u16(*channels);
+            writer.put_u16(16); // samplesize = 16
+            writer.put_u32(0); // pre_defined + reserved
+            writer.put_u32(*sample_rate << 16); // samplerate (16.16)
 
-            // 'esds' box
-            let esds_pos = writer.start_box(b"esds");
-            writer.buf.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags 0
-
-            // DecoderSpecificInfo payload (tag 0x05)
-            let mut dsi = Vec::with_capacity(2 + config.len());
-            dsi.push(0x05);
-            dsi.push(config.len() as u8);
-            dsi.extend_from_slice(config);
-
-            // DecoderConfigDescriptor payload (tag 0x04)
-            let dcd_payload_len = 13 + dsi.len();
-            let mut dcd = Vec::with_capacity(2 + dcd_payload_len);
-            dcd.push(0x04);
-            dcd.push(dcd_payload_len as u8);
-            dcd.push(0x40); // Audio ISO/IEC 14496-3 (AAC)
-            dcd.push(0x15); // AudioStream
-            dcd.extend_from_slice(&[0, 0, 0]); // bufferSizeDB
-            dcd.extend_from_slice(&0u32.to_be_bytes()); // maxBitrate
-            dcd.extend_from_slice(&0u32.to_be_bytes()); // avgBitrate
-            dcd.extend_from_slice(&dsi);
-
-            // SLConfigDescriptor (tag 0x06)
-            let sl = vec![0x06, 0x01, 0x02];
+            let esds_pos = writer.start_full_box(b"esds", 0, 0);
+            let dsi_len = 2 + config.len();
+            let dcd_payload_len = 13 + dsi_len;
+            let dcd_len = 2 + dcd_payload_len;
+            let sl_len = 3;
+            let es_payload_len = 3 + dcd_len + sl_len;
 
             // ES_Descriptor (tag 0x03)
-            let es_payload_len = 3 + dcd.len() + sl.len();
-            let mut es = Vec::with_capacity(2 + es_payload_len);
-            es.push(0x03);
-            es.push(es_payload_len as u8);
-            es.extend_from_slice(&2u16.to_be_bytes()); // ES_ID = 2
-            es.push(0); // flags
-            es.extend_from_slice(&dcd);
-            es.extend_from_slice(&sl);
+            writer.put_u8(0x03);
+            writer.put_u8(es_payload_len as u8);
+            writer.put_u16(2); // ES_ID = 2
+            writer.put_u8(0); // flags
 
-            writer.buf.extend_from_slice(&es);
+            // DecoderConfigDescriptor (tag 0x04)
+            writer.put_u8(0x04);
+            writer.put_u8(dcd_payload_len as u8);
+            writer.put_u8(0x40); // Audio ISO/IEC 14496-3 (AAC)
+            writer.put_u8(0x15); // AudioStream
+            writer.put_zeros(11); // bufferSizeDB(3) + maxBitrate(4) + avgBitrate(4)
+
+            // DecoderSpecificInfo (tag 0x05)
+            writer.put_u8(0x05);
+            writer.put_u8(config.len() as u8);
+            writer.put_slice(config);
+
+            // SLConfigDescriptor (tag 0x06)
+            writer.put_slice(&[0x06, 0x01, 0x02]);
+
             writer.end_box(esds_pos);
             writer.end_box(mp4a_pos);
         }
@@ -282,16 +293,13 @@ pub fn write_audio_stsd(writer: &mut BoxWriter, codec: &AudioCodecConfig) {
             sample_rate,
         } => {
             let alaw_pos = writer.start_box(b"alaw");
-            let mut alaw_hdr = Vec::with_capacity(28);
-            alaw_hdr.extend_from_slice(&[0u8; 6]);
-            alaw_hdr.extend_from_slice(&1u16.to_be_bytes());
-            alaw_hdr.extend_from_slice(&[0u8; 8]);
-            alaw_hdr.extend_from_slice(&channels.to_be_bytes());
-            alaw_hdr.extend_from_slice(&16u16.to_be_bytes());
-            alaw_hdr.extend_from_slice(&0u16.to_be_bytes());
-            alaw_hdr.extend_from_slice(&0u16.to_be_bytes());
-            alaw_hdr.extend_from_slice(&(*sample_rate << 16).to_be_bytes());
-            writer.buf.extend_from_slice(&alaw_hdr);
+            writer.put_zeros(6);
+            writer.put_u16(1);
+            writer.put_zeros(8);
+            writer.put_u16(*channels);
+            writer.put_u16(16);
+            writer.put_u32(0);
+            writer.put_u32(*sample_rate << 16);
             writer.end_box(alaw_pos);
         }
         AudioCodecConfig::Pcmu {
@@ -299,21 +307,93 @@ pub fn write_audio_stsd(writer: &mut BoxWriter, codec: &AudioCodecConfig) {
             sample_rate,
         } => {
             let ulaw_pos = writer.start_box(b"ulaw");
-            let mut ulaw_hdr = Vec::with_capacity(28);
-            ulaw_hdr.extend_from_slice(&[0u8; 6]);
-            ulaw_hdr.extend_from_slice(&1u16.to_be_bytes());
-            ulaw_hdr.extend_from_slice(&[0u8; 8]);
-            ulaw_hdr.extend_from_slice(&channels.to_be_bytes());
-            ulaw_hdr.extend_from_slice(&16u16.to_be_bytes());
-            ulaw_hdr.extend_from_slice(&0u16.to_be_bytes());
-            ulaw_hdr.extend_from_slice(&0u16.to_be_bytes());
-            ulaw_hdr.extend_from_slice(&(*sample_rate << 16).to_be_bytes());
-            writer.buf.extend_from_slice(&ulaw_hdr);
+            writer.put_zeros(6);
+            writer.put_u16(1);
+            writer.put_zeros(8);
+            writer.put_u16(*channels);
+            writer.put_u16(16);
+            writer.put_u32(0);
+            writer.put_u32(*sample_rate << 16);
             writer.end_box(ulaw_pos);
         }
     }
 
     writer.end_box(stsd_pos);
+}
+
+fn write_dinf(writer: &mut BoxWriter) {
+    let dinf_pos = writer.start_box(b"dinf");
+    let dref_pos = writer.start_full_box(b"dref", 0, 0);
+    writer.put_u32(1); // entry_count = 1
+    writer.put_u32(12); // url box size
+    writer.put_slice(b"url ");
+    writer.put_slice(&[0, 0, 0, 1]); // version 0, flags 1
+    writer.end_box(dref_pos);
+    writer.end_box(dinf_pos);
+}
+
+fn write_unity_matrix(writer: &mut BoxWriter) {
+    const UNITY_MATRIX: [u32; 9] = [
+        0x00010000, 0, 0,
+        0, 0x00010000, 0,
+        0, 0, 0x40000000,
+    ];
+    for val in UNITY_MATRIX {
+        writer.put_u32(val);
+    }
+}
+
+fn write_mvhd(writer: &mut BoxWriter, duration: u32, next_track_id: u32) {
+    let pos = writer.start_full_box(b"mvhd", 0, 0);
+    writer.put_u32(0); // creation time
+    writer.put_u32(0); // modification time
+    writer.put_u32(90000); // timescale 90k
+    writer.put_u32(duration);
+    writer.put_u32(0x00010000); // rate 1.0
+    writer.put_u16(0x0100); // vol 1.0
+    writer.put_zeros(10); // reserved
+    write_unity_matrix(writer);
+    writer.put_zeros(24); // pre-defined
+    writer.put_u32(next_track_id);
+    writer.end_box(pos);
+}
+
+fn write_tkhd(writer: &mut BoxWriter, track_id: u32, duration: u32, volume: u16, width: u32, height: u32) {
+    let pos = writer.start_full_box(b"tkhd", 0, 0x07);
+    writer.put_u32(0);
+    writer.put_u32(0);
+    writer.put_u32(track_id);
+    writer.put_u32(0);
+    writer.put_u32(duration);
+    writer.put_zeros(8);
+    writer.put_u16(0);
+    writer.put_u16(0);
+    writer.put_u16(volume);
+    writer.put_u16(0);
+    write_unity_matrix(writer);
+    writer.put_u32(width << 16);
+    writer.put_u32(height << 16);
+    writer.end_box(pos);
+}
+
+fn write_mdhd(writer: &mut BoxWriter, timescale: u32, duration: u32) {
+    let pos = writer.start_full_box(b"mdhd", 0, 0);
+    writer.put_u32(0);
+    writer.put_u32(0);
+    writer.put_u32(timescale);
+    writer.put_u32(duration);
+    writer.put_u16(0x55C4); // und
+    writer.put_u16(0);
+    writer.end_box(pos);
+}
+
+fn write_hdlr(writer: &mut BoxWriter, handler_type: &[u8; 4], name: &[u8]) {
+    let pos = writer.start_full_box(b"hdlr", 0, 0);
+    writer.put_u32(0);
+    writer.put_slice(handler_type);
+    writer.put_zeros(12);
+    writer.put_slice(name);
+    writer.end_box(pos);
 }
 
 /// Generate a complete, standalone progressive MP4 file (`ftyp` + `moov` + `mdat`)
@@ -333,22 +413,15 @@ pub fn build_standalone_mp4_header(
         VideoCodecConfig::H265 { width, height, .. } => (*width, *height),
     };
 
-    let total_video_bytes: usize = samples
-        .iter()
-        .map(|s| s.nalus.iter().map(|n| 4 + n.len()).sum::<usize>())
-        .sum();
-    let total_audio_bytes: usize = audio
-        .map(|(_, a_samples)| a_samples.iter().map(|s| s.data.len()).sum::<usize>())
-        .unwrap_or(0);
-
-    let mut writer = BoxWriter::with_capacity(4096 + samples.len() * 12);
+    let audio_count = audio.map(|(_, a)| a.len()).unwrap_or(0);
+    let mut writer = BoxWriter::with_capacity(2048 + samples.len() * 12 + audio_count * 12);
 
     // 1. 'ftyp'
-    let mut ftyp = Vec::with_capacity(16);
-    ftyp.extend_from_slice(b"isom");
-    ftyp.extend_from_slice(&0x00000200u32.to_be_bytes());
-    ftyp.extend_from_slice(b"isomiso2mp41");
-    writer.write_box(b"ftyp", &ftyp);
+    let ftyp_pos = writer.start_box(b"ftyp");
+    writer.put_slice(b"isom");
+    writer.put_u32(0x00000200);
+    writer.put_slice(b"isomiso2mp41");
+    writer.end_box(ftyp_pos);
 
     let total_video_duration: u32 = samples.iter().map(|s| s.duration).sum();
     let (total_audio_duration_native, audio_duration_90k) = if let Some((acfg, a_samples)) = audio {
@@ -365,168 +438,104 @@ pub fn build_standalone_mp4_header(
 
     // 2. 'moov'
     let moov_pos = writer.start_box(b"moov");
-
-    let unity_matrix: [u32; 9] = [
-        0x00010000, 0, 0,
-        0, 0x00010000, 0,
-        0, 0, 0x40000000,
-    ];
-
-    // 'mvhd'
-    let mut mvhd = Vec::with_capacity(96);
-    mvhd.extend_from_slice(&0u32.to_be_bytes()); // creation time
-    mvhd.extend_from_slice(&0u32.to_be_bytes()); // modification time
-    mvhd.extend_from_slice(&90000u32.to_be_bytes()); // timescale 90k
-    mvhd.extend_from_slice(&movie_duration.to_be_bytes()); // duration
-    mvhd.extend_from_slice(&0x00010000u32.to_be_bytes()); // rate 1.0
-    mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // vol 1.0
-    mvhd.extend_from_slice(&[0u8; 10]); // reserved
-    for val in unity_matrix {
-        mvhd.extend_from_slice(&val.to_be_bytes());
-    }
-    mvhd.extend_from_slice(&[0u8; 24]);
-    mvhd.extend_from_slice(&next_track_id.to_be_bytes());
-    writer.write_full_box(b"mvhd", 0, 0, &mvhd);
+    write_mvhd(&mut writer, movie_duration, next_track_id);
 
     // ================= TRACK 1: VIDEO =================
     let v_trak_pos = writer.start_box(b"trak");
+    write_tkhd(&mut writer, 1, total_video_duration, 0, width, height);
 
-    // 'tkhd'
-    let mut v_tkhd = Vec::with_capacity(80);
-    v_tkhd.extend_from_slice(&0u32.to_be_bytes());
-    v_tkhd.extend_from_slice(&0u32.to_be_bytes());
-    v_tkhd.extend_from_slice(&1u32.to_be_bytes()); // track_id = 1
-    v_tkhd.extend_from_slice(&0u32.to_be_bytes());
-    v_tkhd.extend_from_slice(&total_video_duration.to_be_bytes());
-    v_tkhd.extend_from_slice(&[0u8; 8]);
-    v_tkhd.extend_from_slice(&0u16.to_be_bytes());
-    v_tkhd.extend_from_slice(&0u16.to_be_bytes());
-    v_tkhd.extend_from_slice(&0u16.to_be_bytes());
-    v_tkhd.extend_from_slice(&0u16.to_be_bytes());
-    for val in unity_matrix {
-        v_tkhd.extend_from_slice(&val.to_be_bytes());
-    }
-    v_tkhd.extend_from_slice(&(width << 16).to_be_bytes());
-    v_tkhd.extend_from_slice(&(height << 16).to_be_bytes());
-    writer.write_full_box(b"tkhd", 0, 0x07, &v_tkhd);
-
-    // 'mdia'
     let v_mdia_pos = writer.start_box(b"mdia");
+    write_mdhd(&mut writer, 90000, total_video_duration);
+    write_hdlr(&mut writer, b"vide", b"VideoHandler\0");
 
-    // 'mdhd'
-    let mut v_mdhd = Vec::with_capacity(20);
-    v_mdhd.extend_from_slice(&0u32.to_be_bytes());
-    v_mdhd.extend_from_slice(&0u32.to_be_bytes());
-    v_mdhd.extend_from_slice(&90000u32.to_be_bytes());
-    v_mdhd.extend_from_slice(&total_video_duration.to_be_bytes());
-    v_mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // und
-    v_mdhd.extend_from_slice(&0u16.to_be_bytes());
-    writer.write_full_box(b"mdhd", 0, 0, &v_mdhd);
-
-    // 'hdlr'
-    let mut v_hdlr = Vec::with_capacity(32);
-    v_hdlr.extend_from_slice(&0u32.to_be_bytes());
-    v_hdlr.extend_from_slice(b"vide");
-    v_hdlr.extend_from_slice(&[0u8; 12]);
-    v_hdlr.extend_from_slice(b"VideoHandler\0");
-    writer.write_full_box(b"hdlr", 0, 0, &v_hdlr);
-
-    // 'minf'
     let v_minf_pos = writer.start_box(b"minf");
     writer.write_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+    write_dinf(&mut writer);
 
-    // 'dinf'
-    let v_dinf_pos = writer.start_box(b"dinf");
-    let mut dref = Vec::with_capacity(20);
-    dref.extend_from_slice(&1u32.to_be_bytes());
-    dref.extend_from_slice(&12u32.to_be_bytes());
-    dref.extend_from_slice(b"url ");
-    dref.extend_from_slice(&[0, 0, 0, 1]);
-    writer.write_full_box(b"dref", 0, 0, &dref);
-    writer.end_box(v_dinf_pos);
-
-    // 'stbl'
     let v_stbl_pos = writer.start_box(b"stbl");
 
-    // 'stsd'
     match codec_config {
-        VideoCodecConfig::H264 {
-            sps,
-            pps,
-            width,
-            height,
-        } => {
+        VideoCodecConfig::H264 { sps, pps, width, height } => {
             write_avc1_stsd(&mut writer, sps, pps, *width, *height);
         }
-        VideoCodecConfig::H265 {
-            vps,
-            sps,
-            pps,
-            width,
-            height,
-        } => {
+        VideoCodecConfig::H265 { vps, sps, pps, width, height } => {
             write_hvc1_stsd(&mut writer, vps, sps, pps, *width, *height);
         }
     }
 
-    // 'stts' (video duration entries)
-    let mut v_stts_entries: Vec<(u32, u32)> = Vec::new();
+    // 'stts' (run-length encoded video durations written directly into writer.buf)
+    let v_stts_pos = writer.start_full_box(b"stts", 0, 0);
+    let v_stts_count_pos = writer.buf.len();
+    writer.put_u32(0); // placeholder entry_count
+    let mut v_stts_entries = 0u32;
+    let mut run_count = 0u32;
+    let mut run_delta = 0u32;
     for s in samples {
-        if let Some(last) = v_stts_entries.last_mut()
-            && last.1 == s.duration {
-                last.0 += 1;
-                continue;
+        if run_count > 0 && run_delta == s.duration {
+            run_count += 1;
+        } else {
+            if run_count > 0 {
+                writer.put_u32(run_count);
+                writer.put_u32(run_delta);
+                v_stts_entries += 1;
             }
-        v_stts_entries.push((1, s.duration));
-    }
-    let mut v_stts_payload = Vec::with_capacity(4 + v_stts_entries.len() * 8);
-    v_stts_payload.extend_from_slice(&(v_stts_entries.len() as u32).to_be_bytes());
-    for (count, delta) in v_stts_entries {
-        v_stts_payload.extend_from_slice(&count.to_be_bytes());
-        v_stts_payload.extend_from_slice(&delta.to_be_bytes());
-    }
-    writer.write_full_box(b"stts", 0, 0, &v_stts_payload);
-
-    // 'stss' (keyframes / sync samples)
-    let mut keyframes: Vec<u32> = Vec::new();
-    for (idx, s) in samples.iter().enumerate() {
-        if s.is_keyframe {
-            keyframes.push((idx + 1) as u32);
+            run_count = 1;
+            run_delta = s.duration;
         }
     }
-    if keyframes.is_empty() && !samples.is_empty() {
-        keyframes.push(1);
+    if run_count > 0 {
+        writer.put_u32(run_count);
+        writer.put_u32(run_delta);
+        v_stts_entries += 1;
     }
-    let mut stss_payload = Vec::with_capacity(4 + keyframes.len() * 4);
-    stss_payload.extend_from_slice(&(keyframes.len() as u32).to_be_bytes());
-    for kf in keyframes {
-        stss_payload.extend_from_slice(&kf.to_be_bytes());
+    writer.buf[v_stts_count_pos..v_stts_count_pos + 4].copy_from_slice(&v_stts_entries.to_be_bytes());
+    writer.end_box(v_stts_pos);
+
+    // 'stss' (keyframes / sync samples)
+    let v_stss_pos = writer.start_full_box(b"stss", 0, 0);
+    let v_stss_count_pos = writer.buf.len();
+    writer.put_u32(0); // placeholder entry_count
+    let mut kf_count = 0u32;
+    for (idx, s) in samples.iter().enumerate() {
+        if s.is_keyframe {
+            writer.put_u32((idx + 1) as u32);
+            kf_count += 1;
+        }
     }
-    writer.write_full_box(b"stss", 0, 0, &stss_payload);
+    if kf_count == 0 && !samples.is_empty() {
+        writer.put_u32(1);
+        kf_count = 1;
+    }
+    writer.buf[v_stss_count_pos..v_stss_count_pos + 4].copy_from_slice(&kf_count.to_be_bytes());
+    writer.end_box(v_stss_pos);
 
     // 'stsc' (sample to chunk: 1 sample per chunk)
-    let mut v_stsc_payload = Vec::with_capacity(16);
-    v_stsc_payload.extend_from_slice(&1u32.to_be_bytes()); // entry count = 1
-    v_stsc_payload.extend_from_slice(&1u32.to_be_bytes()); // first chunk = 1
-    v_stsc_payload.extend_from_slice(&1u32.to_be_bytes()); // samples per chunk = 1
-    v_stsc_payload.extend_from_slice(&1u32.to_be_bytes()); // sample description index = 1
-    writer.write_full_box(b"stsc", 0, 0, &v_stsc_payload);
+    let v_stsc_pos = writer.start_full_box(b"stsc", 0, 0);
+    writer.put_u32(1);
+    writer.put_u32(1);
+    writer.put_u32(1);
+    writer.put_u32(1);
+    writer.end_box(v_stsc_pos);
 
-    // 'stsz' (sample sizes)
-    let mut v_stsz_payload = Vec::with_capacity(8 + samples.len() * 4);
-    v_stsz_payload.extend_from_slice(&0u32.to_be_bytes()); // sample_size = 0 (variable)
-    v_stsz_payload.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    // 'stsz' (sample sizes, summing s.nalus only once)
+    let v_stsz_pos = writer.start_full_box(b"stsz", 0, 0);
+    writer.put_u32(0); // variable sample_size
+    writer.put_u32(samples.len() as u32);
+    let v_stsz_entries_pos = writer.buf.len();
+    let mut total_video_bytes = 0usize;
     for s in samples {
-        let s_size: u32 = s.nalus.iter().map(|n| 4 + n.len() as u32).sum();
-        v_stsz_payload.extend_from_slice(&s_size.to_be_bytes());
+        let s_size: usize = s.nalus.iter().map(|n| 4 + n.len()).sum();
+        total_video_bytes += s_size;
+        writer.put_u32(s_size as u32);
     }
-    writer.write_full_box(b"stsz", 0, 0, &v_stsz_payload);
+    writer.end_box(v_stsz_pos);
 
     // 'stco' (chunk offsets placeholder for video)
-    let v_stco_pos = writer.buf.len();
-    let mut v_stco_payload = vec![0u8; 4 + samples.len() * 4];
-    v_stco_payload[0..4].copy_from_slice(&(samples.len() as u32).to_be_bytes());
-    writer.write_full_box(b"stco", 0, 0, &v_stco_payload);
+    let v_stco_pos = writer.start_full_box(b"stco", 0, 0);
+    writer.put_u32(samples.len() as u32);
+    let v_stco_entries_pos = writer.buf.len();
+    writer.put_zeros(samples.len() * 4);
+    writer.end_box(v_stco_pos);
 
     writer.end_box(v_stbl_pos);
     writer.end_box(v_minf_pos);
@@ -534,149 +543,127 @@ pub fn build_standalone_mp4_header(
     writer.end_box(v_trak_pos);
 
     // ================= TRACK 2: AUDIO (OPTIONAL) =================
-    let mut a_stco_pos = None;
+    let mut a_stco_info: Option<(usize, usize)> = None;
+    let mut total_audio_bytes = 0usize;
     if let Some((acfg, a_samples)) = audio
-        && !a_samples.is_empty() {
-            let a_trak_pos = writer.start_box(b"trak");
+        && !a_samples.is_empty()
+    {
+        let a_trak_pos = writer.start_box(b"trak");
+        write_tkhd(&mut writer, 2, audio_duration_90k, 0x0100, 0, 0);
 
-            // 'tkhd' (audio: vol 1.0, width=0, height=0)
-            let mut a_tkhd = Vec::with_capacity(80);
-            a_tkhd.extend_from_slice(&0u32.to_be_bytes());
-            a_tkhd.extend_from_slice(&0u32.to_be_bytes());
-            a_tkhd.extend_from_slice(&2u32.to_be_bytes()); // track_id = 2
-            a_tkhd.extend_from_slice(&0u32.to_be_bytes());
-            a_tkhd.extend_from_slice(&audio_duration_90k.to_be_bytes());
-            a_tkhd.extend_from_slice(&[0u8; 8]);
-            a_tkhd.extend_from_slice(&0u16.to_be_bytes());
-            a_tkhd.extend_from_slice(&0u16.to_be_bytes());
-            a_tkhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
-            a_tkhd.extend_from_slice(&0u16.to_be_bytes());
-            for val in unity_matrix {
-                a_tkhd.extend_from_slice(&val.to_be_bytes());
+        let a_mdia_pos = writer.start_box(b"mdia");
+        write_mdhd(&mut writer, acfg.sample_rate(), total_audio_duration_native);
+        write_hdlr(&mut writer, b"soun", b"SoundHandler\0");
+
+        let a_minf_pos = writer.start_box(b"minf");
+        writer.write_full_box(b"smhd", 0, 0, &[0u8; 4]);
+        write_dinf(&mut writer);
+
+        let a_stbl_pos = writer.start_box(b"stbl");
+        write_audio_stsd(&mut writer, acfg);
+
+        // 'stts'
+        let a_stts_pos = writer.start_full_box(b"stts", 0, 0);
+        let a_stts_count_pos = writer.buf.len();
+        writer.put_u32(0);
+        let mut a_stts_entries = 0u32;
+        let mut a_run_count = 0u32;
+        let mut a_run_delta = 0u32;
+        for s in a_samples.iter() {
+            if a_run_count > 0 && a_run_delta == s.duration {
+                a_run_count += 1;
+            } else {
+                if a_run_count > 0 {
+                    writer.put_u32(a_run_count);
+                    writer.put_u32(a_run_delta);
+                    a_stts_entries += 1;
+                }
+                a_run_count = 1;
+                a_run_delta = s.duration;
             }
-            a_tkhd.extend_from_slice(&0u32.to_be_bytes()); // width = 0
-            a_tkhd.extend_from_slice(&0u32.to_be_bytes()); // height = 0
-            writer.write_full_box(b"tkhd", 0, 0x07, &a_tkhd);
-
-            // 'mdia'
-            let a_mdia_pos = writer.start_box(b"mdia");
-
-            // 'mdhd'
-            let mut a_mdhd = Vec::with_capacity(20);
-            a_mdhd.extend_from_slice(&0u32.to_be_bytes());
-            a_mdhd.extend_from_slice(&0u32.to_be_bytes());
-            a_mdhd.extend_from_slice(&acfg.sample_rate().to_be_bytes());
-            a_mdhd.extend_from_slice(&total_audio_duration_native.to_be_bytes());
-            a_mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // und
-            a_mdhd.extend_from_slice(&0u16.to_be_bytes());
-            writer.write_full_box(b"mdhd", 0, 0, &a_mdhd);
-
-            // 'hdlr'
-            let mut a_hdlr = Vec::with_capacity(32);
-            a_hdlr.extend_from_slice(&0u32.to_be_bytes());
-            a_hdlr.extend_from_slice(b"soun");
-            a_hdlr.extend_from_slice(&[0u8; 12]);
-            a_hdlr.extend_from_slice(b"SoundHandler\0");
-            writer.write_full_box(b"hdlr", 0, 0, &a_hdlr);
-
-            // 'minf'
-            let a_minf_pos = writer.start_box(b"minf");
-            // 'smhd'
-            writer.write_full_box(b"smhd", 0, 0, &[0u8; 4]);
-
-            // 'dinf'
-            let a_dinf_pos = writer.start_box(b"dinf");
-            let mut a_dref = Vec::with_capacity(20);
-            a_dref.extend_from_slice(&1u32.to_be_bytes());
-            a_dref.extend_from_slice(&12u32.to_be_bytes());
-            a_dref.extend_from_slice(b"url ");
-            a_dref.extend_from_slice(&[0, 0, 0, 1]);
-            writer.write_full_box(b"dref", 0, 0, &a_dref);
-            writer.end_box(a_dinf_pos);
-
-            // 'stbl'
-            let a_stbl_pos = writer.start_box(b"stbl");
-
-            // 'stsd'
-            write_audio_stsd(&mut writer, acfg);
-
-            // 'stts' (audio duration entries)
-            let mut a_stts_entries: Vec<(u32, u32)> = Vec::new();
-            for s in a_samples.iter() {
-                if let Some(last) = a_stts_entries.last_mut()
-                    && last.1 == s.duration {
-                        last.0 += 1;
-                        continue;
-                    }
-                a_stts_entries.push((1, s.duration));
-            }
-            let mut a_stts_payload = Vec::with_capacity(4 + a_stts_entries.len() * 8);
-            a_stts_payload.extend_from_slice(&(a_stts_entries.len() as u32).to_be_bytes());
-            for (count, delta) in a_stts_entries {
-                a_stts_payload.extend_from_slice(&count.to_be_bytes());
-                a_stts_payload.extend_from_slice(&delta.to_be_bytes());
-            }
-            writer.write_full_box(b"stts", 0, 0, &a_stts_payload);
-
-            // 'stsc' (1 audio sample per chunk)
-            let mut a_stsc_payload = Vec::with_capacity(16);
-            a_stsc_payload.extend_from_slice(&1u32.to_be_bytes());
-            a_stsc_payload.extend_from_slice(&1u32.to_be_bytes());
-            a_stsc_payload.extend_from_slice(&1u32.to_be_bytes());
-            a_stsc_payload.extend_from_slice(&1u32.to_be_bytes());
-            writer.write_full_box(b"stsc", 0, 0, &a_stsc_payload);
-
-            // 'stsz' (audio sample sizes)
-            let mut a_stsz_payload = Vec::with_capacity(8 + a_samples.len() * 4);
-            a_stsz_payload.extend_from_slice(&0u32.to_be_bytes());
-            a_stsz_payload.extend_from_slice(&(a_samples.len() as u32).to_be_bytes());
-            for s in a_samples.iter() {
-                a_stsz_payload.extend_from_slice(&(s.data.len() as u32).to_be_bytes());
-            }
-            writer.write_full_box(b"stsz", 0, 0, &a_stsz_payload);
-
-            // 'stco' (chunk offsets placeholder for audio)
-            let pos = writer.buf.len();
-            let mut a_stco_payload = vec![0u8; 4 + a_samples.len() * 4];
-            a_stco_payload[0..4].copy_from_slice(&(a_samples.len() as u32).to_be_bytes());
-            writer.write_full_box(b"stco", 0, 0, &a_stco_payload);
-            a_stco_pos = Some(pos);
-
-            writer.end_box(a_stbl_pos);
-            writer.end_box(a_minf_pos);
-            writer.end_box(a_mdia_pos);
-            writer.end_box(a_trak_pos);
         }
+        if a_run_count > 0 {
+            writer.put_u32(a_run_count);
+            writer.put_u32(a_run_delta);
+            a_stts_entries += 1;
+        }
+        writer.buf[a_stts_count_pos..a_stts_count_pos + 4].copy_from_slice(&a_stts_entries.to_be_bytes());
+        writer.end_box(a_stts_pos);
+
+        // 'stsc' (1 audio sample per chunk)
+        let a_stsc_pos = writer.start_full_box(b"stsc", 0, 0);
+        writer.put_u32(1);
+        writer.put_u32(1);
+        writer.put_u32(1);
+        writer.put_u32(1);
+        writer.end_box(a_stsc_pos);
+
+        // 'stsz'
+        let a_stsz_pos = writer.start_full_box(b"stsz", 0, 0);
+        writer.put_u32(0);
+        writer.put_u32(a_samples.len() as u32);
+        let a_stsz_entries_pos = writer.buf.len();
+        for s in a_samples.iter() {
+            let sz = s.data.len();
+            total_audio_bytes += sz;
+            writer.put_u32(sz as u32);
+        }
+        writer.end_box(a_stsz_pos);
+
+        // 'stco'
+        let a_stco_pos = writer.start_full_box(b"stco", 0, 0);
+        writer.put_u32(a_samples.len() as u32);
+        let a_stco_entries_pos = writer.buf.len();
+        writer.put_zeros(a_samples.len() * 4);
+        writer.end_box(a_stco_pos);
+        a_stco_info = Some((a_stsz_entries_pos, a_stco_entries_pos));
+
+        writer.end_box(a_stbl_pos);
+        writer.end_box(a_minf_pos);
+        writer.end_box(a_mdia_pos);
+        writer.end_box(a_trak_pos);
+    }
 
     writer.end_box(moov_pos);
 
     // Now moov is closed and its length is fixed!
     let mdat_pos = writer.buf.len();
-    let mut current_offset = (mdat_pos + 8) as u32; // 8 bytes for mdat box header
+    let mut current_offset = (mdat_pos + 8) as u32;
 
-    // Patch video stco offsets
-    let v_stco_entries_pos = v_stco_pos + 16;
-    for (i, s) in samples.iter().enumerate() {
+    // Patch video stco offsets directly from already-written v_stsz entries
+    for i in 0..samples.len() {
+        let stsz_off = v_stsz_entries_pos + i * 4;
+        let s_size = u32::from_be_bytes([
+            writer.buf[stsz_off],
+            writer.buf[stsz_off + 1],
+            writer.buf[stsz_off + 2],
+            writer.buf[stsz_off + 3],
+        ]);
         let target = v_stco_entries_pos + i * 4;
         writer.buf[target..target + 4].copy_from_slice(&current_offset.to_be_bytes());
-        let s_size: u32 = s.nalus.iter().map(|n| 4 + n.len() as u32).sum();
         current_offset += s_size;
     }
 
-    // Patch audio stco offsets if audio is present
-    if let (Some(a_pos), Some((_, a_samples))) = (a_stco_pos, audio) {
-        let a_stco_entries_pos = a_pos + 16;
-        for (i, s) in a_samples.iter().enumerate() {
+    // Patch audio stco offsets directly from a_stsz entries
+    if let (Some((a_stsz_entries_pos, a_stco_entries_pos)), Some((_, a_samples))) = (a_stco_info, audio) {
+        for i in 0..a_samples.len() {
+            let stsz_off = a_stsz_entries_pos + i * 4;
+            let s_size = u32::from_be_bytes([
+                writer.buf[stsz_off],
+                writer.buf[stsz_off + 1],
+                writer.buf[stsz_off + 2],
+                writer.buf[stsz_off + 3],
+            ]);
             let target = a_stco_entries_pos + i * 4;
             writer.buf[target..target + 4].copy_from_slice(&current_offset.to_be_bytes());
-            current_offset += s.data.len() as u32;
+            current_offset += s_size;
         }
     }
 
     // 3. 'mdat' header
     let mdat_size = (8 + total_video_bytes + total_audio_bytes) as u32;
-    writer.buf.extend_from_slice(&mdat_size.to_be_bytes());
-    writer.buf.extend_from_slice(b"mdat");
+    writer.put_u32(mdat_size);
+    writer.put_slice(b"mdat");
 
     writer.buf
 }
@@ -719,161 +706,68 @@ pub fn build_standalone_mp4(
     samples: &[VideoSample],
     audio: Option<(&AudioCodecConfig, &[AudioSample])>,
 ) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let _ = write_standalone_mp4(&mut buf, codec_config, samples, audio);
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut buf = build_standalone_mp4_header(codec_config, samples, audio);
+    if buf.len() >= 8 {
+        let mdat_size = u32::from_be_bytes([buf[buf.len() - 8], buf[buf.len() - 7], buf[buf.len() - 6], buf[buf.len() - 5]]) as usize;
+        buf.reserve(mdat_size.saturating_sub(8));
+    }
+    for s in samples {
+        for nalu in &s.nalus {
+            buf.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+            buf.extend_from_slice(nalu);
+        }
+    }
+    if let Some((_, a_samples)) = audio {
+        for s in a_samples {
+            buf.extend_from_slice(&s.data);
+        }
+    }
     buf
 }
 
-/// Generate ISO BMFF Initialization Segment (`ftyp` + `moov`) for H.264
-pub fn make_h264_init_segment(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
+fn make_fmp4_init_segment(codec: &VideoCodecConfig) -> Vec<u8> {
     let mut writer = BoxWriter::with_capacity(1024);
 
-    // 1. 'ftyp' box (24 bytes)
-    // Major brand: isom, Minor version: 0x00000200, Compatible: isom, iso6, mp41
-    let mut ftyp = Vec::with_capacity(16);
-    ftyp.extend_from_slice(b"isom");
-    ftyp.extend_from_slice(&0x00000200u32.to_be_bytes());
-    ftyp.extend_from_slice(b"isomiso6mp41");
-    writer.write_box(b"ftyp", &ftyp);
+    // 1. 'ftyp' box
+    let ftyp_pos = writer.start_box(b"ftyp");
+    writer.put_slice(b"isom");
+    writer.put_u32(0x00000200);
+    writer.put_slice(b"isomiso6mp41");
+    writer.end_box(ftyp_pos);
 
     // 2. 'moov' box
     let moov_pos = writer.start_box(b"moov");
-
-    // 'mvhd' box (108 bytes)
-    // version 0, flags 0, creation 0, mod 0, timescale 90000, duration 0, rate 1.0, vol 1.0
-    let mut mvhd = Vec::with_capacity(96);
-    mvhd.extend_from_slice(&0u32.to_be_bytes()); // creation time
-    mvhd.extend_from_slice(&0u32.to_be_bytes()); // modification time
-    mvhd.extend_from_slice(&90000u32.to_be_bytes()); // timescale
-    mvhd.extend_from_slice(&0u32.to_be_bytes()); // duration = 0 for live fMP4
-    mvhd.extend_from_slice(&0x00010000u32.to_be_bytes()); // rate = 1.0
-    mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume = 1.0
-    mvhd.extend_from_slice(&[0u8; 10]); // reserved
-    // Unity matrix (3x3)
-    let unity_matrix: [u32; 9] = [
-        0x00010000, 0, 0,
-        0, 0x00010000, 0,
-        0, 0, 0x40000000,
-    ];
-    for val in unity_matrix {
-        mvhd.extend_from_slice(&val.to_be_bytes());
-    }
-    mvhd.extend_from_slice(&[0u8; 24]); // pre-defined
-    mvhd.extend_from_slice(&2u32.to_be_bytes()); // next_track_id = 2
-    writer.write_full_box(b"mvhd", 0, 0, &mvhd);
+    write_mvhd(&mut writer, 0, 2);
 
     // 'trak' box (Video Track ID = 1)
     let trak_pos = writer.start_box(b"trak");
+    let (width, height) = match codec {
+        VideoCodecConfig::H264 { width, height, .. } => (*width, *height),
+        VideoCodecConfig::H265 { width, height, .. } => (*width, *height),
+    };
+    write_tkhd(&mut writer, 1, 0, 0, width, height);
 
-    // 'tkhd' box
-    // version 0, flags 0x07 (track enabled, track in movie, track in preview)
-    let mut tkhd = Vec::with_capacity(80);
-    tkhd.extend_from_slice(&0u32.to_be_bytes()); // creation time
-    tkhd.extend_from_slice(&0u32.to_be_bytes()); // mod time
-    tkhd.extend_from_slice(&1u32.to_be_bytes()); // track_id = 1
-    tkhd.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    tkhd.extend_from_slice(&0u32.to_be_bytes()); // duration = 0
-    tkhd.extend_from_slice(&[0u8; 8]); // reserved
-    tkhd.extend_from_slice(&0u16.to_be_bytes()); // layer = 0
-    tkhd.extend_from_slice(&0u16.to_be_bytes()); // alternate group = 0
-    tkhd.extend_from_slice(&0u16.to_be_bytes()); // volume = 0 (video)
-    tkhd.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    for val in unity_matrix {
-        tkhd.extend_from_slice(&val.to_be_bytes());
-    }
-    tkhd.extend_from_slice(&(width << 16).to_be_bytes()); // width (16.16 fixed point)
-    tkhd.extend_from_slice(&(height << 16).to_be_bytes()); // height (16.16 fixed point)
-    writer.write_full_box(b"tkhd", 0, 0x07, &tkhd);
-
-    // 'mdia' box
     let mdia_pos = writer.start_box(b"mdia");
+    write_mdhd(&mut writer, 90000, 0);
+    write_hdlr(&mut writer, b"vide", b"VideoHandler\0");
 
-    // 'mdhd' box (Media Header: timescale 90000, duration 0)
-    let mut mdhd = Vec::with_capacity(20);
-    mdhd.extend_from_slice(&0u32.to_be_bytes()); // creation
-    mdhd.extend_from_slice(&0u32.to_be_bytes()); // mod
-    mdhd.extend_from_slice(&90000u32.to_be_bytes()); // timescale
-    mdhd.extend_from_slice(&0u32.to_be_bytes()); // duration
-    mdhd.extend_from_slice(&0x55C4u16.to_be_bytes()); // language = 'und'
-    mdhd.extend_from_slice(&0u16.to_be_bytes()); // pre-defined
-    writer.write_full_box(b"mdhd", 0, 0, &mdhd);
-
-    // 'hdlr' box (Handler: vide)
-    let mut hdlr = Vec::with_capacity(32);
-    hdlr.extend_from_slice(&0u32.to_be_bytes()); // pre-defined
-    hdlr.extend_from_slice(b"vide"); // handler_type
-    hdlr.extend_from_slice(&[0u8; 12]); // reserved
-    hdlr.extend_from_slice(b"VideoHandler\0");
-    writer.write_full_box(b"hdlr", 0, 0, &hdlr);
-
-    // 'minf' box (Media Information)
     let minf_pos = writer.start_box(b"minf");
+    writer.write_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+    write_dinf(&mut writer);
 
-    // 'vmhd' box (Video Media Header)
-    writer.write_full_box(b"vmhd", 0, 1, &[0u8; 8]); // graphicsmode = 0, opcolor = 0
-
-    // 'dinf' box
-    let dinf_pos = writer.start_box(b"dinf");
-    // 'dref' box containing single 'url ' box with flag 1 (in-file)
-    let mut dref = Vec::with_capacity(20);
-    dref.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
-    // 'url ' box inside dref
-    dref.extend_from_slice(&12u32.to_be_bytes()); // size of url box
-    dref.extend_from_slice(b"url ");
-    dref.extend_from_slice(&[0, 0, 0, 1]); // version 0, flags 1
-    writer.write_full_box(b"dref", 0, 0, &dref);
-    writer.end_box(dinf_pos);
-
-    // 'stbl' box (Sample Table)
     let stbl_pos = writer.start_box(b"stbl");
+    match codec {
+        VideoCodecConfig::H264 { sps, pps, width, height } => {
+            write_avc1_stsd(&mut writer, sps, pps, *width, *height);
+        }
+        VideoCodecConfig::H265 { vps, sps, pps, width, height } => {
+            write_hvc1_stsd(&mut writer, vps, sps, pps, *width, *height);
+        }
+    }
 
-    // 'stsd' box (Sample Description)
-    let stsd_pos = writer.start_box(b"stsd");
-    writer.buf.extend_from_slice(&[0, 0, 0, 0]); // version 0, flags 0
-    writer.buf.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
-
-    // 'avc1' box
-    let avc1_pos = writer.start_box(b"avc1");
-    let mut avc1_hdr = Vec::with_capacity(70);
-    avc1_hdr.extend_from_slice(&[0u8; 6]); // reserved
-    avc1_hdr.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index = 1
-    avc1_hdr.extend_from_slice(&0u16.to_be_bytes()); // pre-defined
-    avc1_hdr.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    avc1_hdr.extend_from_slice(&[0u8; 12]); // pre-defined
-    avc1_hdr.extend_from_slice(&(width as u16).to_be_bytes()); // width
-    avc1_hdr.extend_from_slice(&(height as u16).to_be_bytes()); // height
-    avc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes()); // horizresolution 72 dpi
-    avc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes()); // vertresolution 72 dpi
-    avc1_hdr.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    avc1_hdr.extend_from_slice(&1u16.to_be_bytes()); // frame_count = 1
-    avc1_hdr.extend_from_slice(&[0u8; 32]); // compressorname (32 bytes)
-    avc1_hdr.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
-    avc1_hdr.extend_from_slice(&(-1i16).to_be_bytes()); // pre-defined = -1
-    writer.buf.extend_from_slice(&avc1_hdr);
-
-    // 'avcC' box (AVC Configuration Record with SPS and PPS)
-    let profile = if sps.len() > 1 { sps[1] } else { 0x64 }; // High profile default
-    let compat = if sps.len() > 2 { sps[2] } else { 0x00 };
-    let level = if sps.len() > 3 { sps[3] } else { 0x28 }; // Level 4.0 default
-
-    let mut avcc = Vec::with_capacity(32 + sps.len() + pps.len());
-    avcc.push(1); // configurationVersion = 1
-    avcc.push(profile); // AVCProfileIndication
-    avcc.push(compat); // profile_compatibility
-    avcc.push(level); // AVCLevelIndication
-    avcc.push(0xFF); // lengthSizeMinusOne = 3 (4 bytes length prefix)
-    avcc.push(0xE1); // numOfSequenceParameterSets = 1
-    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-    avcc.extend_from_slice(sps);
-    avcc.push(1); // numOfPictureParameterSets = 1
-    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-    avcc.extend_from_slice(pps);
-    writer.write_box(b"avcC", &avcc);
-
-    writer.end_box(avc1_pos);
-    writer.end_box(stsd_pos);
-
-    // Empty stts, stsc, stsz, stco for fMP4
     writer.write_full_box(b"stts", 0, 0, &[0u8; 4]);
     writer.write_full_box(b"stsc", 0, 0, &[0u8; 4]);
     writer.write_full_box(b"stsz", 0, 0, &[0u8; 8]);
@@ -886,19 +780,27 @@ pub fn make_h264_init_segment(sps: &[u8], pps: &[u8], width: u32, height: u32) -
 
     // 'mvex' box (Movie Extends)
     let mvex_pos = writer.start_box(b"mvex");
-    // 'trex' box (Track Extends for track 1)
-    let mut trex = Vec::with_capacity(24);
-    trex.extend_from_slice(&1u32.to_be_bytes()); // track_id = 1
-    trex.extend_from_slice(&1u32.to_be_bytes()); // default_sample_description_index = 1
-    trex.extend_from_slice(&3000u32.to_be_bytes()); // default_sample_duration = 3000 (30fps)
-    trex.extend_from_slice(&0u32.to_be_bytes()); // default_sample_size = 0
-    trex.extend_from_slice(&0u32.to_be_bytes()); // default_sample_flags = 0
-    writer.write_full_box(b"trex", 0, 0, &trex);
+    let trex_pos = writer.start_full_box(b"trex", 0, 0);
+    writer.put_u32(1); // track_id = 1
+    writer.put_u32(1); // default_sample_description_index = 1
+    writer.put_u32(3000); // default_sample_duration = 3000
+    writer.put_u32(0); // default_sample_size = 0
+    writer.put_u32(0); // default_sample_flags = 0
+    writer.end_box(trex_pos);
     writer.end_box(mvex_pos);
 
     writer.end_box(moov_pos);
-
     writer.buf
+}
+
+/// Generate ISO BMFF Initialization Segment (`ftyp` + `moov`) for H.264
+pub fn make_h264_init_segment(sps: &[u8], pps: &[u8], width: u32, height: u32) -> Vec<u8> {
+    make_fmp4_init_segment(&VideoCodecConfig::H264 {
+        sps: sps.to_vec(),
+        pps: pps.to_vec(),
+        width,
+        height,
+    })
 }
 
 /// Generate ISO BMFF Media Segment (`moof` + `mdat`) containing a video frame
@@ -1267,7 +1169,7 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// H.264 RTP Depacketizer: reconstructs complete NALUs from single NAL, STAP-A, and FU-A RTP packets
 pub struct H264RtpDepacketizer {
-    fu_buffer: Vec<u8>,
+    fu_buffer: bytes::BytesMut,
     current_frame: Vec<bytes::Bytes>,
     last_timestamp: Option<u32>,
     pub sps: Option<Vec<u8>>,
@@ -1278,7 +1180,7 @@ pub struct H264RtpDepacketizer {
 impl H264RtpDepacketizer {
     pub fn new() -> Self {
         Self {
-            fu_buffer: Vec::with_capacity(65536),
+            fu_buffer: bytes::BytesMut::with_capacity(65536),
             current_frame: Vec::new(),
             last_timestamp: None,
             sps: None,
@@ -1356,16 +1258,18 @@ impl H264RtpDepacketizer {
 
                 if s_bit {
                     self.fu_buffer.clear();
+                    if self.fu_buffer.capacity() < 4096 {
+                        self.fu_buffer.reserve(65536);
+                    }
                     let reconstructed_header = (indicator & 0xE0) | inner_type;
-                    self.fu_buffer.push(reconstructed_header);
+                    self.fu_buffer.extend_from_slice(&[reconstructed_header]);
                     self.fu_buffer.extend_from_slice(&payload[2..]);
                 } else if !self.fu_buffer.is_empty() {
                     self.fu_buffer.extend_from_slice(&payload[2..]);
                 }
 
                 if e_bit && !self.fu_buffer.is_empty() {
-                    let complete_nalu = bytes::Bytes::copy_from_slice(&self.fu_buffer);
-                    self.fu_buffer.clear();
+                    let complete_nalu = self.fu_buffer.split().freeze();
                     if inner_type == 7 && self.sps.as_deref() != Some(&complete_nalu[..]) {
                         self.sps = Some(complete_nalu.to_vec());
                     } else if inner_type == 8 && self.pps.as_deref() != Some(&complete_nalu[..]) {
@@ -1395,178 +1299,18 @@ pub fn make_h265_init_segment(
     width: u32,
     height: u32,
 ) -> Vec<u8> {
-    let mut writer = BoxWriter::with_capacity(1024);
-
-    // 1. 'ftyp' box
-    let mut ftyp = Vec::with_capacity(16);
-    ftyp.extend_from_slice(b"isom");
-    ftyp.extend_from_slice(&0x00000200u32.to_be_bytes());
-    ftyp.extend_from_slice(b"isomiso6mp41");
-    writer.write_box(b"ftyp", &ftyp);
-
-    // 2. 'moov' box
-    let moov_pos = writer.start_box(b"moov");
-
-    let unity_matrix: [u32; 9] = [
-        0x00010000, 0, 0,
-        0, 0x00010000, 0,
-        0, 0, 0x40000000,
-    ];
-
-    let mut mvhd = Vec::with_capacity(96);
-    mvhd.extend_from_slice(&0u32.to_be_bytes());
-    mvhd.extend_from_slice(&0u32.to_be_bytes());
-    mvhd.extend_from_slice(&90000u32.to_be_bytes());
-    mvhd.extend_from_slice(&0u32.to_be_bytes());
-    mvhd.extend_from_slice(&0x00010000u32.to_be_bytes());
-    mvhd.extend_from_slice(&0x0100u16.to_be_bytes());
-    mvhd.extend_from_slice(&[0u8; 10]);
-    for val in unity_matrix {
-        mvhd.extend_from_slice(&val.to_be_bytes());
-    }
-    mvhd.extend_from_slice(&[0u8; 24]);
-    mvhd.extend_from_slice(&2u32.to_be_bytes());
-    writer.write_full_box(b"mvhd", 0, 0, &mvhd);
-
-    let trak_pos = writer.start_box(b"trak");
-
-    let mut tkhd = Vec::with_capacity(80);
-    tkhd.extend_from_slice(&0u32.to_be_bytes());
-    tkhd.extend_from_slice(&0u32.to_be_bytes());
-    tkhd.extend_from_slice(&1u32.to_be_bytes());
-    tkhd.extend_from_slice(&0u32.to_be_bytes());
-    tkhd.extend_from_slice(&0u32.to_be_bytes());
-    tkhd.extend_from_slice(&[0u8; 8]);
-    tkhd.extend_from_slice(&0u16.to_be_bytes());
-    tkhd.extend_from_slice(&0u16.to_be_bytes());
-    tkhd.extend_from_slice(&0u16.to_be_bytes());
-    tkhd.extend_from_slice(&0u16.to_be_bytes());
-    for val in unity_matrix {
-        tkhd.extend_from_slice(&val.to_be_bytes());
-    }
-    tkhd.extend_from_slice(&(width << 16).to_be_bytes());
-    tkhd.extend_from_slice(&(height << 16).to_be_bytes());
-    writer.write_full_box(b"tkhd", 0, 0x07, &tkhd);
-
-    let mdia_pos = writer.start_box(b"mdia");
-
-    let mut mdhd = Vec::with_capacity(20);
-    mdhd.extend_from_slice(&0u32.to_be_bytes());
-    mdhd.extend_from_slice(&0u32.to_be_bytes());
-    mdhd.extend_from_slice(&90000u32.to_be_bytes());
-    mdhd.extend_from_slice(&0u32.to_be_bytes());
-    mdhd.extend_from_slice(&0x55C4u16.to_be_bytes());
-    mdhd.extend_from_slice(&0u16.to_be_bytes());
-    writer.write_full_box(b"mdhd", 0, 0, &mdhd);
-
-    let mut hdlr = Vec::with_capacity(32);
-    hdlr.extend_from_slice(&0u32.to_be_bytes());
-    hdlr.extend_from_slice(b"vide");
-    hdlr.extend_from_slice(&[0u8; 12]);
-    hdlr.extend_from_slice(b"VideoHandler\0");
-    writer.write_full_box(b"hdlr", 0, 0, &hdlr);
-
-    let minf_pos = writer.start_box(b"minf");
-    writer.write_full_box(b"vmhd", 0, 1, &[0u8; 8]);
-
-    let dinf_pos = writer.start_box(b"dinf");
-    let mut dref = Vec::with_capacity(20);
-    dref.extend_from_slice(&1u32.to_be_bytes());
-    dref.extend_from_slice(&12u32.to_be_bytes());
-    dref.extend_from_slice(b"url ");
-    dref.extend_from_slice(&[0, 0, 0, 1]);
-    writer.write_full_box(b"dref", 0, 0, &dref);
-    writer.end_box(dinf_pos);
-
-    let stbl_pos = writer.start_box(b"stbl");
-
-    let stsd_pos = writer.start_box(b"stsd");
-    writer.buf.extend_from_slice(&[0, 0, 0, 0]);
-    writer.buf.extend_from_slice(&1u32.to_be_bytes());
-
-    // 'hvc1' box
-    let hvc1_pos = writer.start_box(b"hvc1");
-    let mut hvc1_hdr = Vec::with_capacity(70);
-    hvc1_hdr.extend_from_slice(&[0u8; 6]);
-    hvc1_hdr.extend_from_slice(&1u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&[0u8; 12]);
-    hvc1_hdr.extend_from_slice(&(width as u16).to_be_bytes());
-    hvc1_hdr.extend_from_slice(&(height as u16).to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0x00480000u32.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&0u32.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&1u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&[0u8; 32]);
-    hvc1_hdr.extend_from_slice(&0x0018u16.to_be_bytes());
-    hvc1_hdr.extend_from_slice(&(-1i16).to_be_bytes());
-    writer.buf.extend_from_slice(&hvc1_hdr);
-
-    // 'hvcC' box (HEVCDecoderConfigurationRecord, ISO/IEC 14496-15)
-    // Remove emulation prevention bytes from SPS RBSP before extracting profile_tier_level
-    let sps_rbsp = unescape_rbsp(if sps.len() >= 2 { &sps[2..] } else { sps });
-
-    let mut hvcc = vec![0u8; 23];
-    hvcc[0] = 1; // configurationVersion = 1
-    if sps_rbsp.len() >= 13 {
-        // sps_rbsp[1..13]: profile_tier_level (12 bytes: profile_space/tier/profile_idc, 32-bit compat, 48-bit constraints, 8-bit level_idc)
-        hvcc[1..13].copy_from_slice(&sps_rbsp[1..13]);
-    } else {
-        hvcc[1] = 0x01; // Main profile
-        hvcc[2] = 0x60;
-        hvcc[12] = 150; // level 5.0 default
-    }
-    hvcc[13] = 0xF0;
-    hvcc[14] = 0x00;
-    hvcc[15] = 0xFC;
-    hvcc[16] = 0xFD; // chromaFormat = 1 (4:2:0)
-    hvcc[17] = 0xF8; // 8-bit luma
-    hvcc[18] = 0xF8; // 8-bit chroma
-    hvcc[19] = 0x00;
-    hvcc[20] = 0x00;
-    hvcc[21] = 0x0F; // bit(2) constantFrameRate=0, bit(3) numTemporalLayers=1, bit(1) temporalIdNested=1, lengthSizeMinusOne=3
-    hvcc[22] = 0x03; // numOfArrays = 3 (VPS, SPS, PPS)
-
-    for (nal_type, nalu) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
-        hvcc.push(0x80 | (nal_type & 0x3F));
-        hvcc.extend_from_slice(&1u16.to_be_bytes());
-        hvcc.extend_from_slice(&(nalu.len() as u16).to_be_bytes());
-        hvcc.extend_from_slice(nalu);
-    }
-    writer.write_box(b"hvcC", &hvcc);
-
-    writer.end_box(hvc1_pos);
-    writer.end_box(stsd_pos);
-
-    writer.write_full_box(b"stts", 0, 0, &[0u8; 4]);
-    writer.write_full_box(b"stsc", 0, 0, &[0u8; 4]);
-    writer.write_full_box(b"stsz", 0, 0, &[0u8; 8]);
-    writer.write_full_box(b"stco", 0, 0, &[0u8; 4]);
-
-    writer.end_box(stbl_pos);
-    writer.end_box(minf_pos);
-    writer.end_box(mdia_pos);
-    writer.end_box(trak_pos);
-
-    let mvex_pos = writer.start_box(b"mvex");
-    let mut trex = Vec::with_capacity(24);
-    trex.extend_from_slice(&1u32.to_be_bytes());
-    trex.extend_from_slice(&1u32.to_be_bytes());
-    trex.extend_from_slice(&3000u32.to_be_bytes());
-    trex.extend_from_slice(&0u32.to_be_bytes());
-    trex.extend_from_slice(&0u32.to_be_bytes());
-    writer.write_full_box(b"trex", 0, 0, &trex);
-    writer.end_box(mvex_pos);
-
-    writer.end_box(moov_pos);
-
-    writer.buf
+    make_fmp4_init_segment(&VideoCodecConfig::H265 {
+        vps: vps.to_vec(),
+        sps: sps.to_vec(),
+        pps: pps.to_vec(),
+        width,
+        height,
+    })
 }
 
 /// H.265 RTP Depacketizer: reconstructs complete NALUs from single NAL, AP (48), and FU (49) RTP packets
 pub struct H265RtpDepacketizer {
-    fu_buffer: Vec<u8>,
+    fu_buffer: bytes::BytesMut,
     current_frame: Vec<bytes::Bytes>,
     last_timestamp: Option<u32>,
     pub vps: Option<Vec<u8>>,
@@ -1578,7 +1322,7 @@ pub struct H265RtpDepacketizer {
 impl H265RtpDepacketizer {
     pub fn new() -> Self {
         Self {
-            fu_buffer: Vec::with_capacity(65536),
+            fu_buffer: bytes::BytesMut::with_capacity(65536),
             current_frame: Vec::new(),
             last_timestamp: None,
             vps: None,
@@ -1659,17 +1403,18 @@ impl H265RtpDepacketizer {
 
             if s_bit {
                 self.fu_buffer.clear();
+                if self.fu_buffer.capacity() < 4096 {
+                    self.fu_buffer.reserve(65536);
+                }
                 let reconstructed_h0 = (h0 & 0x81) | (inner_type << 1);
-                self.fu_buffer.push(reconstructed_h0);
-                self.fu_buffer.push(h1);
+                self.fu_buffer.extend_from_slice(&[reconstructed_h0, h1]);
                 self.fu_buffer.extend_from_slice(&payload[3..]);
             } else if !self.fu_buffer.is_empty() {
                 self.fu_buffer.extend_from_slice(&payload[3..]);
             }
 
             if e_bit && !self.fu_buffer.is_empty() {
-                let complete_nalu = bytes::Bytes::copy_from_slice(&self.fu_buffer);
-                self.fu_buffer.clear();
+                let complete_nalu = self.fu_buffer.split().freeze();
                 self.cache_param_set(&complete_nalu);
                 self.current_frame.push(complete_nalu);
             }
@@ -1905,9 +1650,9 @@ mod tests {
         // Header: S=0, E=1, Type=5 (0x45)
         let fu_end = vec![0x7C, 0x45, 0xCC, 0xDD];
         let p2 = crate::core::RtpPacket::create(96, 2, 1000, 1234, true, &fu_end);
-        let frame = depack.feed_packet(&p2);
-        assert!(frame.is_some());
-        assert!(depack.fu_buffer.capacity() >= 65536);
+        let frame = depack.feed_packet(&p2).expect("complete frame");
+        assert_eq!(frame.2[0].len(), 5);
+        assert!(depack.fu_buffer.capacity() >= 65536 - 5);
     }
 
     #[test]
