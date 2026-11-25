@@ -74,7 +74,7 @@ fn spawn_segment_writer() -> tokio::sync::mpsc::Sender<SegmentJob> {
                 let target_file = job.output_dir.join(format!("{}@{}.mp4", job.stream_name, date_str));
                 let tmp_file = job.output_dir.join(format!(".{}@{}.mp4.tmp", job.stream_name, date_str));
                 let write_res = std::fs::File::create(&tmp_file).and_then(|file| {
-                    let mut writer = std::io::BufWriter::with_capacity(65536, file);
+                    let mut writer = std::io::BufWriter::with_capacity(262144, file);
                     let bytes = write_standalone_mp4(&mut writer, &job.codec_config, &job.samples, None)?;
                     writer.flush()?;
                     Ok(bytes)
@@ -206,7 +206,15 @@ impl SegmentRecorder {
                 }
             }
 
+            struct CachedH265Cfg {
+                vps: Vec<u8>,
+                sps: Vec<u8>,
+                pps: Vec<u8>,
+                cfg: VideoCodecConfig,
+            }
             let mut current_segment: Option<ActiveSegment> = None;
+            let mut cached_h264_cfg: Option<(Vec<u8>, Vec<u8>, VideoCodecConfig)> = None;
+            let mut cached_h265_cfg: Option<CachedH265Cfg> = None;
 
             loop {
                 let packet = tokio::select! {
@@ -313,38 +321,68 @@ impl SegmentRecorder {
                 if should_cut {
                     let finished_seg = current_segment.take().unwrap();
 
-                    // Resolve codec config
+                    // Resolve codec config (reusing cached dimensions when SPS/PPS/VPS unchanged)
                     let codec_config_opt = if let Some(ref d) = h265_depack {
-                        let track_params = video_track.get_param_sets_data();
-                        let vps = d.vps.clone().or(track_params.h265_vps);
-                        let sps = d.sps.clone().or(track_params.h265_sps);
-                        let pps = d.pps.clone().or(track_params.h265_pps);
+                        let (vps, sps, pps) = if d.vps.is_some() && d.sps.is_some() && d.pps.is_some() {
+                            (d.vps.clone(), d.sps.clone(), d.pps.clone())
+                        } else {
+                            let (tv, ts, tp) = video_track.get_h265_vps_sps_pps();
+                            (
+                                d.vps.clone().or(tv),
+                                d.sps.clone().or(ts),
+                                d.pps.clone().or(tp),
+                            )
+                        };
 
                         if let (Some(vps), Some(sps), Some(pps)) = (vps, sps, pps) {
-                            let (w, h, _) = parse_h265_sps(&sps);
-                            Some(VideoCodecConfig::H265 {
-                                vps,
-                                sps,
-                                pps,
-                                width: w,
-                                height: h,
-                            })
+                            let cfg = match cached_h265_cfg.as_ref() {
+                                Some(cached) if cached.vps == vps && cached.sps == sps && cached.pps == pps => cached.cfg.clone(),
+                                _ => {
+                                    let (w, h, _) = parse_h265_sps(&sps);
+                                    let c = VideoCodecConfig::H265 {
+                                        vps: vps.clone(),
+                                        sps: sps.clone(),
+                                        pps: pps.clone(),
+                                        width: w,
+                                        height: h,
+                                    };
+                                    cached_h265_cfg = Some(CachedH265Cfg {
+                                        vps,
+                                        sps,
+                                        pps,
+                                        cfg: c.clone(),
+                                    });
+                                    c
+                                }
+                            };
+                            Some(cfg)
                         } else {
                             None
                         }
                     } else if let Some(ref d) = h264_depack {
-                        let track_params = video_track.get_param_sets_data();
-                        let sps = d.sps.clone().or(track_params.h264_sps);
-                        let pps = d.pps.clone().or(track_params.h264_pps);
+                        let (sps, pps) = if d.sps.is_some() && d.pps.is_some() {
+                            (d.sps.clone(), d.pps.clone())
+                        } else {
+                            let (ts, tp) = video_track.get_h264_sps_pps();
+                            (d.sps.clone().or(ts), d.pps.clone().or(tp))
+                        };
 
                         if let (Some(sps), Some(pps)) = (sps, pps) {
-                            let (w, h) = parse_h264_sps_dimensions(&sps);
-                            Some(VideoCodecConfig::H264 {
-                                sps,
-                                pps,
-                                width: w,
-                                height: h,
-                            })
+                            let cfg = match cached_h264_cfg.as_ref() {
+                                Some((cs, cp, c)) if *cs == sps && *cp == pps => c.clone(),
+                                _ => {
+                                    let (w, h) = parse_h264_sps_dimensions(&sps);
+                                    let c = VideoCodecConfig::H264 {
+                                        sps: sps.clone(),
+                                        pps: pps.clone(),
+                                        width: w,
+                                        height: h,
+                                    };
+                                    cached_h264_cfg = Some((sps, pps, c.clone()));
+                                    c
+                                }
+                            };
+                            Some(cfg)
                         } else {
                             None
                         }
@@ -686,24 +724,37 @@ const RECORDER_POLL_SECS: usize = 10;
 fn run_recorder_supervisor(camera: &str) -> ! {
     #[cfg(unix)]
     unsafe {
-        libc::signal(libc::SIGINT, shim_on_signal as *const () as usize);
-        libc::signal(libc::SIGTERM, shim_on_signal as *const () as usize);
-        libc::signal(libc::SIGHUP, shim_on_signal as *const () as usize);
+        // Install handlers without SA_RESTART so poll() returns immediately with EINTR on signal
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = shim_on_signal as *const () as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
     }
+
+    let mut status_client = KeepAliveStatusClient::new();
 
     while !SHIM_SHUTDOWN.load(Ordering::SeqCst) {
         // Recorder gone (e.g. rust2rtc restarted)? Ask for it again.
-        if matches!(call_rust2rtc_record_status(camera), Some(false)) {
+        if matches!(status_client.query_active(camera), Some(false)) {
             let _ = call_rust2rtc_record_api(camera, "start");
         }
 
-        // Sleep in 1s slices so shutdown signals are honoured promptly.
-        for _ in 0..RECORDER_POLL_SECS {
-            if SHIM_SHUTDOWN.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        if SHIM_SHUTDOWN.load(Ordering::SeqCst) {
+            break;
         }
+        #[cfg(unix)]
+        unsafe {
+            libc::poll(
+                std::ptr::null_mut(),
+                0,
+                (RECORDER_POLL_SECS * 1000) as libc::c_int,
+            );
+        }
+        #[cfg(not(unix))]
+        std::thread::sleep(std::time::Duration::from_secs(RECORDER_POLL_SECS as u64));
     }
 
     eprintln!("[rust2rtc ffmpeg-shim] Stopping in-process recording for '{}'", camera);
@@ -711,39 +762,124 @@ fn run_recorder_supervisor(camera: &str) -> ! {
     std::process::exit(0);
 }
 
-/// Query `/api/record?action=status` and report whether the in-process
-/// recorder is currently active. `None` when the API is unreachable or the
-/// response carries no recognisable flag.
-fn call_rust2rtc_record_status(stream: &str) -> Option<bool> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
+struct KeepAliveStatusClient {
+    api_port: u16,
+    conn: Option<std::net::TcpStream>,
+    buf: Vec<u8>,
+}
 
-    let api_port: u16 = std::env::var("GO2RTC_API_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(1984);
-
-    let mut conn = TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], api_port)),
-        Duration::from_millis(500),
-    )
-    .ok()?;
-    let req = format!(
-        "GET /api/record?stream={}&action=status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-        stream, api_port
-    );
-    conn.write_all(req.as_bytes()).ok()?;
-
-    let mut reader = BufReader::new(conn);
-    let mut status_line = String::new();
-    reader.read_line(&mut status_line).ok()?;
-    if !status_line.contains(" 200 ") {
-        return None;
+impl KeepAliveStatusClient {
+    fn new() -> Self {
+        let api_port = std::env::var("GO2RTC_API_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(1984);
+        Self {
+            api_port,
+            conn: None,
+            buf: Vec::with_capacity(1024),
+        }
     }
-    let mut body = String::new();
-    reader.read_to_string(&mut body).ok()?;
-    status_reports_active(&body)
+
+    fn query_active(&mut self, stream: &str) -> Option<bool> {
+        for _attempt in 0..2 {
+            if let Some(res) = self.query_once(stream) {
+                return res;
+            }
+            self.conn = None;
+        }
+        None
+    }
+
+    /// Returns `Some(parsed)` when the HTTP exchange completed cleanly (even if
+    /// status was non-200), or `None` when the socket dropped and should be reconnected.
+    fn query_once(&mut self, stream: &str) -> Option<Option<bool>> {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        if self.conn.is_none() {
+            let conn = TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], self.api_port)),
+                Duration::from_millis(500),
+            )
+            .ok()?;
+            let _ = conn.set_read_timeout(Some(Duration::from_millis(1000)));
+            let _ = conn.set_write_timeout(Some(Duration::from_millis(500)));
+            self.conn = Some(conn);
+        }
+
+        let conn = self.conn.as_mut()?;
+        let req = format!(
+            "GET /api/record?stream={}&action=status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n",
+            stream, self.api_port
+        );
+        if conn.write_all(req.as_bytes()).is_err() {
+            return None;
+        }
+
+        self.buf.clear();
+        let mut chunk = [0u8; 512];
+        let header_end = loop {
+            if let Some(pos) = memchr::memmem::find(&self.buf, b"\r\n\r\n") {
+                break pos;
+            }
+            match conn.read(&mut chunk) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+
+        let header_str = std::str::from_utf8(&self.buf[..header_end]).ok()?;
+        let mut lines = header_str.lines();
+        let status_line = lines.next()?;
+        if !status_line.contains(" 200 ") {
+            self.conn = None;
+            return Some(None);
+        }
+
+        let mut content_len: Option<usize> = None;
+        let mut close_conn = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().ok();
+                } else if k.trim().eq_ignore_ascii_case("connection")
+                    && v.trim().eq_ignore_ascii_case("close")
+                {
+                    close_conn = true;
+                }
+            }
+        }
+
+        let body_start = header_end + 4;
+        let parsed = if let Some(cl) = content_len {
+            while self.buf.len() < body_start + cl {
+                match conn.read(&mut chunk) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let body = std::str::from_utf8(&self.buf[body_start..body_start + cl]).ok()?;
+            status_reports_active(body)
+        } else {
+            loop {
+                match conn.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            self.conn = None;
+            let body = std::str::from_utf8(&self.buf[body_start..]).ok()?;
+            status_reports_active(body)
+        };
+
+        if close_conn {
+            self.conn = None;
+        }
+        Some(parsed)
+    }
 }
 
 /// Parse the `active` flag from a `/api/record` status response body.
