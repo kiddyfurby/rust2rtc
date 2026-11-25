@@ -117,7 +117,7 @@ impl WarmupTask {
     /// One warm-up cycle over all cameras. `Err` describes why nothing
     /// could be warmed (Frigate unreachable, auth rejected, ...).
     async fn warm_cycle(&self) -> Result<(), String> {
-        let cameras = if self.cameras.is_empty() {
+        let cameras: std::borrow::Cow<[String]> = if self.cameras.is_empty() {
             let cameras = self
                 .fetch_camera_list()
                 .await
@@ -125,13 +125,13 @@ impl WarmupTask {
             if cameras.is_empty() {
                 return Err("frigate reports no cameras".to_string());
             }
-            cameras
+            std::borrow::Cow::Owned(cameras)
         } else {
-            self.cameras.clone()
+            std::borrow::Cow::Borrowed(&self.cameras)
         };
 
         let mut warmed = 0usize;
-        for camera in &cameras {
+        for camera in cameras.iter() {
             let start = Instant::now();
             match self.get(&format!("/{camera}/ptz/info")).await {
                 Ok((status, _)) if status == 200 => {
@@ -219,9 +219,7 @@ impl WarmupTask {
 /// names are lowercased. Handles a chunked body, though Frigate's API
 /// answers with content-length.
 fn parse_response(raw: &[u8]) -> std::io::Result<(u16, Vec<(String, String)>, Vec<u8>)> {
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+    let split = memchr::memmem::find(raw, b"\r\n\r\n")
         .ok_or_else(|| malformed("no header terminator"))?;
     let head = std::str::from_utf8(&raw[..split]).map_err(|_| malformed("non-utf8 headers"))?;
     let mut lines = head.split("\r\n");
@@ -250,7 +248,7 @@ fn parse_response(raw: &[u8]) -> std::io::Result<(u16, Vec<(String, String)>, Ve
 fn dechunk(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = data;
-    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+    while let Some(pos) = memchr::memmem::find(rest, b"\r\n") {
         let len = std::str::from_utf8(&rest[..pos])
             .ok()
             .and_then(|s| usize::from_str_radix(s.trim(), 16).ok());
