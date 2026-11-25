@@ -36,6 +36,86 @@ enum RtspOutgoing {
     Msg(Vec<u8>),
 }
 
+enum RespSink {
+    Fast(mpsc::Sender<Vec<u8>>),
+    Multi(mpsc::Sender<RtspOutgoing>),
+}
+
+impl RespSink {
+    async fn send(&self, data: Vec<u8>) {
+        match self {
+            RespSink::Fast(tx) => {
+                let _ = tx.send(data).await;
+            }
+            RespSink::Multi(tx) => {
+                let _ = tx.send(RtspOutgoing::Msg(data)).await;
+            }
+        }
+    }
+}
+
+struct TrackSub {
+    ch: u8,
+    track: Arc<Track>,
+    rx: tokio::sync::broadcast::Receiver<RtpPacket>,
+    is_video: bool,
+    is_hevc: bool,
+    waiting_for_keyframe: bool,
+    closed: bool,
+}
+
+impl TrackSub {
+    fn new(ch: u8, track: Arc<Track>) -> Self {
+        let rx = track.subscribe();
+        let is_video = track.kind == MediaKind::Video;
+        let is_hevc = track.is_hevc;
+        Self {
+            ch,
+            track,
+            rx,
+            is_video,
+            is_hevc,
+            waiting_for_keyframe: is_video,
+            closed: false,
+        }
+    }
+}
+
+async fn write_interleaved_rtp<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    ch: u8,
+    raw: &[u8],
+) -> std::io::Result<()> {
+    let len = raw.len() as u16;
+    let mut header = [b'$', ch, 0, 0];
+    header[2..4].copy_from_slice(&len.to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(raw).await
+}
+
+async fn process_sub_packet<W: tokio::io::AsyncWrite + Unpin>(
+    sub: &mut TrackSub,
+    packet: RtpPacket,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    if sub.is_video {
+        let (is_keyframe, is_param_set) =
+            crate::core::is_keyframe_or_param_set(sub.is_hevc, packet.payload());
+        if sub.waiting_for_keyframe {
+            if !is_keyframe && !is_param_set {
+                return Ok(());
+            }
+            if is_keyframe {
+                for ps_pkt in sub.track.get_param_sets_aligned(packet.timestamp) {
+                    write_interleaved_rtp(writer, sub.ch, &ps_pkt.raw).await?;
+                }
+                sub.waiting_for_keyframe = false;
+            }
+        }
+    }
+    write_interleaved_rtp(writer, sub.ch, &packet.raw).await
+}
+
 pub struct RtspServer {
     listen_addr: String,
     rtsp_port: u16,
@@ -88,32 +168,26 @@ impl RtspServer {
         mut stream: TcpStream,
         _remote_addr: SocketAddr,
     ) -> Result<()> {
-        let mut buffer = BytesMut::with_capacity(8192);
+        let mut buffer = BytesMut::with_capacity(65536);
         let session_id = "12345678";
         let mut _active_stream_id: Option<String> = None;
         let mut _is_publisher = false;
         let mut track_channels: HashMap<u8, Arc<Track>> = HashMap::new();
+        let mut channel_table: [Option<Arc<Track>>; 16] = Default::default();
 
         loop {
-            // Check if buffer contains interleaved binary packet ($)
-            if !buffer.is_empty() && buffer[0] == b'$' {
+            // Drain all complete interleaved binary packets ($) already in buffer
+            let mut need_more = false;
+            while !buffer.is_empty() && buffer[0] == b'$' {
                 if buffer.len() < 4 {
-                    let n = stream.read_buf(&mut buffer).await?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    continue;
+                    need_more = true;
+                    break;
                 }
 
-                let _channel = buffer[1];
                 let length = u16::from_be_bytes([buffer[2], buffer[3]]) as usize;
-
                 if buffer.len() < 4 + length {
-                    let n = stream.read_buf(&mut buffer).await?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    continue;
+                    need_more = true;
+                    break;
                 }
 
                 // Consume packet
@@ -124,7 +198,12 @@ impl RtspServer {
 
                 // Channel % 2 == 0 is RTP (channel + 1 is RTCP)
                 if ch.is_multiple_of(2) {
-                    if let Some(track) = track_channels.get(&ch) {
+                    let track_opt = if (ch as usize) < channel_table.len() {
+                        channel_table[ch as usize].as_ref()
+                    } else {
+                        track_channels.get(&ch)
+                    };
+                    if let Some(track) = track_opt {
                         if let Some(rtp) = RtpPacket::parse(packet_bytes) {
                             track.send(rtp);
                         } else {
@@ -134,6 +213,15 @@ impl RtspServer {
                         trace!(ch = ch, "No track channel found for ch");
                     }
                 }
+            }
+            if need_more {
+                let n = stream.read_buf(&mut buffer).await?;
+                if n == 0 {
+                    return Ok(());
+                }
+                continue;
+            }
+            if !buffer.is_empty() && buffer[0] == b'$' {
                 continue;
             }
 
@@ -200,6 +288,9 @@ impl RtspServer {
                         let stream_obj = self.streams.get_or_create(&stream_id).await;
                         for (idx, track) in tracks.iter().enumerate() {
                             let ch = (idx * 2) as u8;
+                            if (ch as usize) < channel_table.len() {
+                                channel_table[ch as usize] = Some(Arc::clone(track));
+                            }
                             track_channels.insert(ch, Arc::clone(track));
                         }
                         stream_obj.set_tracks(tracks).await;
@@ -297,6 +388,9 @@ impl RtspServer {
                             };
 
                             if let Some(track) = selected_track {
+                                if (ch as usize) < channel_table.len() {
+                                    channel_table[ch as usize] = Some(Arc::clone(&track));
+                                }
                                 track_channels.insert(ch, track);
                             }
                         }
@@ -338,127 +432,269 @@ impl RtspServer {
                         stream.write_all(response.as_bytes()).await?;
 
                         if !track_channels.is_empty() {
-                            let (tx, mut rx) = mpsc::channel::<RtspOutgoing>(1024);
                             let (mut reader, writer) = stream.into_split();
 
-                            // Spawn subscriber per mapped channel
-                            for (&ch, track) in &track_channels {
-                                let mut track_rx = track.subscribe();
-                                let tx_clone = tx.clone();
-                                let track_clone = Arc::clone(track);
-                                let is_video = track.kind == MediaKind::Video;
-                                let is_hevc = is_video
-                                    && (track.codec.name.eq_ignore_ascii_case("H265")
-                                        || track.codec.name.eq_ignore_ascii_case("HEVC"));
+                            let tx_resp = if track_channels.len() <= 2 {
+                                let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Vec<u8>>(16);
+                                let mut subs: Vec<TrackSub> = track_channels
+                                    .iter()
+                                    .map(|(&ch, track)| TrackSub::new(ch, Arc::clone(track)))
+                                    .collect();
+                                subs.sort_by_key(|s| s.ch);
+
+                                let mut sub_iter = subs.into_iter();
+                                let mut sub0 = sub_iter.next().unwrap();
+                                let mut sub1 = sub_iter.next();
 
                                 tokio::spawn(async move {
-                                    let mut waiting_for_keyframe = is_video;
+                                    let mut buf_writer = tokio::io::BufWriter::with_capacity(65536, writer);
 
-                                    if is_video {
-                                        let cached_gop = track_clone.get_gop_packets();
-                                        if !cached_gop.is_empty() {
-                                            for pkt in cached_gop {
-                                                if tx_clone.send(RtspOutgoing::Rtp(ch, pkt.raw)).await.is_err() {
-                                                    return;
+                                    // Replay cached GOP for video track(s) upfront
+                                    for sub in [&mut sub0].into_iter().chain(sub1.iter_mut()) {
+                                        if sub.is_video {
+                                            let cached_gop = sub.track.get_gop_packets();
+                                            if !cached_gop.is_empty() {
+                                                for pkt in cached_gop {
+                                                    if write_interleaved_rtp(&mut buf_writer, sub.ch, &pkt.raw).await.is_err() {
+                                                        return;
+                                                    }
                                                 }
+                                                sub.waiting_for_keyframe = false;
                                             }
-                                            waiting_for_keyframe = false;
                                         }
+                                    }
+                                    if buf_writer.flush().await.is_err() {
+                                        return;
                                     }
 
                                     loop {
-                                        match track_rx.recv().await {
-                                            Ok(packet) => {
-                                                if is_video {
-                                                    let (is_keyframe, is_param_set) =
-                                                        crate::core::is_keyframe_or_param_set(is_hevc, packet.payload());
-                                                    if waiting_for_keyframe {
-                                                        if !is_keyframe && !is_param_set {
-                                                            continue;
-                                                        }
-                                                        if is_keyframe {
-                                                            for ps_pkt in track_clone.get_param_sets_aligned(packet.timestamp) {
-                                                                let _ = tx_clone.send(RtspOutgoing::Rtp(ch, ps_pkt.raw)).await;
-                                                            }
-                                                            waiting_for_keyframe = false;
+                                        let all_closed = sub0.closed && sub1.as_ref().is_none_or(|s| s.closed);
+                                        if all_closed {
+                                            break;
+                                        }
+
+                                        tokio::select! {
+                                            res = sub0.rx.recv(), if !sub0.closed => {
+                                                match res {
+                                                    Ok(pkt) => {
+                                                        if process_sub_packet(&mut sub0, pkt, &mut buf_writer).await.is_err() {
+                                                            break;
                                                         }
                                                     }
+                                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                                        tracing::warn!(channel = sub0.ch, skipped = n, "RTSP track subscriber lagged; skipping to next keyframe");
+                                                        if sub0.is_video {
+                                                            sub0.waiting_for_keyframe = true;
+                                                        }
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                                        sub0.closed = true;
+                                                    }
                                                 }
+                                            }
+                                            res = async { sub1.as_mut().unwrap().rx.recv().await }, if sub1.as_ref().is_some_and(|s| !s.closed) => {
+                                                let s1 = sub1.as_mut().unwrap();
+                                                match res {
+                                                    Ok(pkt) => {
+                                                        if process_sub_packet(s1, pkt, &mut buf_writer).await.is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                                        tracing::warn!(channel = s1.ch, skipped = n, "RTSP track subscriber lagged; skipping to next keyframe");
+                                                        if s1.is_video {
+                                                            s1.waiting_for_keyframe = true;
+                                                        }
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                                        s1.closed = true;
+                                                    }
+                                                }
+                                            }
+                                            ctrl = ctrl_rx.recv() => {
+                                                match ctrl {
+                                                    Some(data) => {
+                                                        if buf_writer.write_all(&data).await.is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    None => break,
+                                                }
+                                            }
+                                        }
 
-                                                if tx_clone.send(RtspOutgoing::Rtp(ch, packet.raw)).await.is_err() {
-                                                    break;
+                                        // Drain bounded burst of ready packets/control messages before flushing
+                                        let mut drained = 0usize;
+                                        while drained < 64 {
+                                            let mut did_work = false;
+                                            if !sub0.closed {
+                                                match sub0.rx.try_recv() {
+                                                    Ok(pkt) => {
+                                                        if process_sub_packet(&mut sub0, pkt, &mut buf_writer).await.is_err() {
+                                                            return;
+                                                        }
+                                                        did_work = true;
+                                                        drained += 1;
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                                                        tracing::warn!(channel = sub0.ch, skipped = n, "RTSP track subscriber lagged; skipping to next keyframe");
+                                                        if sub0.is_video {
+                                                            sub0.waiting_for_keyframe = true;
+                                                        }
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                                        sub0.closed = true;
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
                                                 }
                                             }
-                                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                                tracing::warn!(channel = ch, skipped = n, "RTSP track subscriber lagged; skipping to next keyframe");
-                                                if is_video {
-                                                    waiting_for_keyframe = true;
+                                            if let Some(ref mut s1) = sub1
+                                                && !s1.closed
+                                            {
+                                                match s1.rx.try_recv() {
+                                                    Ok(pkt) => {
+                                                        if process_sub_packet(s1, pkt, &mut buf_writer).await.is_err() {
+                                                            return;
+                                                        }
+                                                        did_work = true;
+                                                        drained += 1;
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                                                        tracing::warn!(channel = s1.ch, skipped = n, "RTSP track subscriber lagged; skipping to next keyframe");
+                                                        if s1.is_video {
+                                                            s1.waiting_for_keyframe = true;
+                                                        }
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                                        s1.closed = true;
+                                                    }
+                                                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
                                                 }
-                                                continue;
                                             }
-                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                            while let Ok(data) = ctrl_rx.try_recv() {
+                                                if buf_writer.write_all(&data).await.is_err() {
+                                                    return;
+                                                }
+                                                did_work = true;
+                                                drained += 1;
+                                            }
+                                            if !did_work {
+                                                break;
+                                            }
+                                        }
+
+                                        if buf_writer.flush().await.is_err() {
+                                            break;
                                         }
                                     }
                                 });
-                            }
 
-                            // Writer task with BufWriter & coalescing
-                            tokio::spawn(async move {
-                                let mut buf_writer = tokio::io::BufWriter::with_capacity(65536, writer);
+                                RespSink::Fast(ctrl_tx)
+                            } else {
+                                let (tx, mut rx) = mpsc::channel::<RtspOutgoing>(1024);
 
-                                while let Some(msg) = rx.recv().await {
-                                    match msg {
-                                        RtspOutgoing::Rtp(ch, raw) => {
-                                            let mut header = [0u8; 4];
-                                            header[0] = b'$';
-                                            header[1] = ch;
-                                            let len = raw.len() as u16;
-                                            header[2..4].copy_from_slice(&len.to_be_bytes());
+                                // Spawn subscriber per mapped channel
+                                for (&ch, track) in &track_channels {
+                                    let mut track_rx = track.subscribe();
+                                    let tx_clone = tx.clone();
+                                    let track_clone = Arc::clone(track);
+                                    let is_video = track.kind == MediaKind::Video;
+                                    let is_hevc = track.is_hevc;
 
-                                            if buf_writer.write_all(&header).await.is_err()
-                                                || buf_writer.write_all(&raw).await.is_err()
-                                            {
-                                                break;
+                                    tokio::spawn(async move {
+                                        let mut waiting_for_keyframe = is_video;
+
+                                        if is_video {
+                                            let cached_gop = track_clone.get_gop_packets();
+                                            if !cached_gop.is_empty() {
+                                                for pkt in cached_gop {
+                                                    if tx_clone.send(RtspOutgoing::Rtp(ch, pkt.raw)).await.is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                                waiting_for_keyframe = false;
                                             }
                                         }
-                                        RtspOutgoing::Msg(data) => {
-                                            if buf_writer.write_all(&data).await.is_err() {
-                                                break;
+
+                                        loop {
+                                            match track_rx.recv().await {
+                                                Ok(packet) => {
+                                                    if is_video {
+                                                        let (is_keyframe, is_param_set) =
+                                                            crate::core::is_keyframe_or_param_set(is_hevc, packet.payload());
+                                                        if waiting_for_keyframe {
+                                                            if !is_keyframe && !is_param_set {
+                                                                continue;
+                                                            }
+                                                            if is_keyframe {
+                                                                for ps_pkt in track_clone.get_param_sets_aligned(packet.timestamp) {
+                                                                    let _ = tx_clone.send(RtspOutgoing::Rtp(ch, ps_pkt.raw)).await;
+                                                                }
+                                                                waiting_for_keyframe = false;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    if tx_clone.send(RtspOutgoing::Rtp(ch, packet.raw)).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                                    tracing::warn!(channel = ch, skipped = n, "RTSP track subscriber lagged; skipping to next keyframe");
+                                                    if is_video {
+                                                        waiting_for_keyframe = true;
+                                                    }
+                                                    continue;
+                                                }
+                                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                             }
                                         }
-                                    }
+                                    });
+                                }
 
-                                    while let Ok(next_msg) = rx.try_recv() {
-                                        match next_msg {
+                                // Writer task with BufWriter & coalescing
+                                tokio::spawn(async move {
+                                    let mut buf_writer = tokio::io::BufWriter::with_capacity(65536, writer);
+
+                                    while let Some(msg) = rx.recv().await {
+                                        match msg {
                                             RtspOutgoing::Rtp(ch, raw) => {
-                                                let mut header = [0u8; 4];
-                                                header[0] = b'$';
-                                                header[1] = ch;
-                                                let len = raw.len() as u16;
-                                                header[2..4].copy_from_slice(&len.to_be_bytes());
-
-                                                if buf_writer.write_all(&header).await.is_err()
-                                                    || buf_writer.write_all(&raw).await.is_err()
-                                                {
-                                                    return;
+                                                if write_interleaved_rtp(&mut buf_writer, ch, &raw).await.is_err() {
+                                                    break;
                                                 }
                                             }
                                             RtspOutgoing::Msg(data) => {
                                                 if buf_writer.write_all(&data).await.is_err() {
-                                                    return;
+                                                    break;
                                                 }
                                             }
                                         }
-                                    }
 
-                                    if buf_writer.flush().await.is_err() {
-                                        break;
+                                        while let Ok(next_msg) = rx.try_recv() {
+                                            match next_msg {
+                                                RtspOutgoing::Rtp(ch, raw) => {
+                                                    if write_interleaved_rtp(&mut buf_writer, ch, &raw).await.is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                                RtspOutgoing::Msg(data) => {
+                                                    if buf_writer.write_all(&data).await.is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if buf_writer.flush().await.is_err() {
+                                            break;
+                                        }
                                     }
-                                }
-                            });
+                                });
+
+                                RespSink::Multi(tx)
+                            };
 
                             // Reader loop for keepalive & teardown
-                            let tx_resp = tx.clone();
                             let mut read_buf = BytesMut::with_capacity(4096);
                             loop {
                                 if let Some(pos) = find_crlf_crlf(&read_buf) {
@@ -482,21 +718,21 @@ impl RtspServer {
                                                     "RTSP/1.0 200 OK\r\nCSeq: {}\r\nSession: {}\r\n\r\n",
                                                     cseq, session_id
                                                 );
-                                                let _ = tx_resp.send(RtspOutgoing::Msg(resp.into_bytes())).await;
+                                                tx_resp.send(resp.into_bytes()).await;
                                             }
                                             "OPTIONS" => {
                                                 let resp = format!(
                                                     "RTSP/1.0 200 OK\r\nCSeq: {}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER\r\n\r\n",
                                                     cseq
                                                 );
-                                                let _ = tx_resp.send(RtspOutgoing::Msg(resp.into_bytes())).await;
+                                                tx_resp.send(resp.into_bytes()).await;
                                             }
                                             "TEARDOWN" => {
                                                 let resp = format!(
                                                     "RTSP/1.0 200 OK\r\nCSeq: {}\r\n\r\n",
                                                     cseq
                                                 );
-                                                let _ = tx_resp.send(RtspOutgoing::Msg(resp.into_bytes())).await;
+                                                tx_resp.send(resp.into_bytes()).await;
                                                 return Ok(());
                                             }
                                             _ => {}

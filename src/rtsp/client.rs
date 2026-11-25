@@ -330,14 +330,18 @@ impl RtspClient {
         // reconnect to restore video flow.
         let has_video = channel_map.values().any(|t| t.kind == MediaKind::Video);
         let video_watchdog_timeout = Duration::from_secs(10);
-        let video_watchdog = tokio::time::sleep(video_watchdog_timeout);
-        tokio::pin!(video_watchdog);
-
-        let read_timeout = tokio::time::sleep(Duration::from_secs(8));
-        tokio::pin!(read_timeout);
+        let read_timeout_dur = Duration::from_secs(8);
+        let mut last_read_at = tokio::time::Instant::now();
+        let mut last_video_at = tokio::time::Instant::now();
+        let mut watchdog_timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            Duration::from_secs(2),
+        );
+        watchdog_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             // Process all buffered binary packets first
+            let mut saw_video = false;
             while !buffer.is_empty() && buffer[0] == b'$' {
                 if buffer.len() < 4 {
                     break;
@@ -367,14 +371,14 @@ impl RtspClient {
                     && let Some(rtp) = RtpPacket::parse(packet_bytes) {
                         stream.packets_recv.fetch_add(1, Ordering::Relaxed);
                         stream.bytes_recv.fetch_add(packet_len, Ordering::Relaxed);
-                        // Reset video watchdog when video RTP arrives
                         if has_video && track.kind == MediaKind::Video {
-                            video_watchdog.as_mut().reset(
-                                tokio::time::Instant::now() + video_watchdog_timeout
-                            );
+                            saw_video = true;
                         }
                         track.send(rtp);
                     }
+            }
+            if saw_video {
+                last_video_at = tokio::time::Instant::now();
             }
 
             // Check if buffer starts with plain text (e.g. RTSP response to keepalive) or desynchronized data
@@ -450,6 +454,7 @@ impl RtspClient {
                                 ).await;
                             }
                             *stream.producer.lock().await = None;
+                            stream.has_producer.store(false, Ordering::Relaxed);
                             stream.clear_tracks().await;
                             return Ok(true);
                         }
@@ -506,7 +511,7 @@ impl RtspClient {
                             return Ok(false);
                         }
                         Ok(_) => {
-                            read_timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(8));
+                            last_read_at = tokio::time::Instant::now();
                         }
                         Err(e) => {
                             warn!(stream = %stream.name, "RTSP TCP socket read error: {}", e);
@@ -514,16 +519,18 @@ impl RtspClient {
                         }
                     }
                 }
-                _ = &mut read_timeout => {
-                    warn!(stream = %stream.name, "RTSP stream read timeout (no packets for 8s), reconnecting");
-                    return Ok(false);
-                }
-                _ = &mut video_watchdog, if has_video => {
-                    warn!(
-                        stream = %stream.name,
-                        "No video RTP for 10s while PLAY active (audio-only degradation), reconnecting"
-                    );
-                    return Ok(false);
+                _ = watchdog_timer.tick() => {
+                    if last_read_at.elapsed() >= read_timeout_dur {
+                        warn!(stream = %stream.name, "RTSP stream read timeout (no packets for 8s), reconnecting");
+                        return Ok(false);
+                    }
+                    if has_video && last_video_at.elapsed() >= video_watchdog_timeout {
+                        warn!(
+                            stream = %stream.name,
+                            "No video RTP for 10s while PLAY active (audio-only degradation), reconnecting"
+                        );
+                        return Ok(false);
+                    }
                 }
             }
         }
