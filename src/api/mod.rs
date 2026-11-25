@@ -1299,42 +1299,60 @@ fn create_dedicated_mjpeg_response(
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
 
     tokio::spawn(async move {
-        let mut stream_buf = Vec::with_capacity(65536);
-        let mut chunk = [0u8; 8192];
+        let mut stream_buf = bytes::BytesMut::with_capacity(131072);
+        let mut scan_pos = 0usize;
+        let soi_finder = memchr::memmem::Finder::new(&[0xFF, 0xD8]);
+        let eoi_finder = memchr::memmem::Finder::new(&[0xFF, 0xD9]);
 
         loop {
-            let n = match stdout.read(&mut chunk).await {
+            match stdout.read_buf(&mut stream_buf).await {
                 Ok(0) | Err(_) => break,
-                Ok(n) => n,
-            };
-            stream_buf.extend_from_slice(&chunk[..n]);
+                Ok(_) => {}
+            }
 
-            while let Some(soi_pos) = crate::ffmpeg::find_marker(&stream_buf, &[0xFF, 0xD8]) {
-                if soi_pos > 0 {
-                    stream_buf.drain(..soi_pos);
+            loop {
+                if !stream_buf.starts_with(&[0xFF, 0xD8]) {
+                    if let Some(soi_pos) = soi_finder.find(&stream_buf) {
+                        let _ = stream_buf.split_to(soi_pos);
+                        scan_pos = 2;
+                    } else {
+                        if stream_buf.ends_with(&[0xFF]) {
+                            let drop_len = stream_buf.len() - 1;
+                            let _ = stream_buf.split_to(drop_len);
+                        } else {
+                            stream_buf.clear();
+                        }
+                        scan_pos = 0;
+                        break;
+                    }
                 }
+
                 if stream_buf.len() < 4 {
                     break;
                 }
-                if let Some(eoi_rel) = crate::ffmpeg::find_marker(&stream_buf[2..], &[0xFF, 0xD9]) {
-                    let eoi_pos = 2 + eoi_rel + 2;
-                    let jpeg = &stream_buf[..eoi_pos];
+
+                let search_start = scan_pos.saturating_sub(1).max(2);
+                if let Some(rel) = eoi_finder.find(&stream_buf[search_start..]) {
+                    let eoi_end = search_start + rel + 2;
+                    let jpeg = stream_buf.split_to(eoi_end).freeze();
+                    scan_pos = 0;
+
                     let part_header = format!(
                         "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
                         jpeg.len()
                     );
-                    let mut packet = Vec::with_capacity(part_header.len() + jpeg.len() + 2);
+                    let mut packet = bytes::BytesMut::with_capacity(part_header.len() + jpeg.len() + 2);
                     packet.extend_from_slice(part_header.as_bytes());
-                    packet.extend_from_slice(jpeg);
+                    packet.extend_from_slice(&jpeg);
                     packet.extend_from_slice(b"\r\n");
 
-                    if tx.send(Bytes::from(packet)).await.is_err() {
+                    if tx.send(packet.freeze()).await.is_err() {
                         // Consumer disconnected
                         let _ = child.kill().await;
                         return;
                     }
-                    stream_buf.drain(..eoi_pos);
                 } else {
+                    scan_pos = stream_buf.len();
                     break;
                 }
             }
@@ -1694,166 +1712,66 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                     let stream_name = src_name.clone();
 
                     if use_native_fmp4 {
-                        // Pure-Rust in-process fMP4 multiplexer (Zero FFmpeg subprocess)
+                        // Pure-Rust in-process fMP4 multiplexer shared across concurrent MSE viewers
                         let vtrack = video_track.unwrap();
-                        info!(stream = %stream_name, is_hevc = has_h265, "Starting pure-Rust in-process MSE fMP4 stream (no FFmpeg)");
+                        let broadcaster = stream.get_or_create_mse_broadcaster(vtrack, has_h265);
+                        info!(stream = %stream_name, is_hevc = has_h265, "Subscribing to shared pure-Rust MSE fMP4 broadcaster");
 
                         mse_handle = Some(tokio::spawn(async move {
-                            let mut rx = vtrack.subscribe();
+                            let mut rx = broadcaster.tx.subscribe();
                             let mut sent_init = false;
-                            let mut seq = 1u32;
-                            let mut base_pts = 0u64;
-                            let mut last_rtp_ts: Option<u32> = None;
+                            let mut last_sent_seq: Option<u32> = None;
 
-                            if has_h265 {
-                                let mut depacketizer = crate::mp4::H265RtpDepacketizer::new();
-                                if let Some(ref fmtp) = vtrack.codec.fmtp
-                                    && let Some((vps, sps, pps)) = crate::webrtc::extract_h265_vps_sps_pps(fmtp) {
-                                        depacketizer.vps = Some(vps);
-                                        depacketizer.sps = Some(sps);
-                                        depacketizer.pps = Some(pps);
+                            // Replay cached init segment + current GOP for instant MSE startup
+                            let cached_init = broadcaster.init_segment.read().unwrap().clone();
+                            let cached_gop = broadcaster.gop_segments.read().unwrap().clone();
+                            if let Some(init_bytes) = cached_init
+                                && !cached_gop.is_empty()
+                            {
+                                if tx_mse.send(Message::Binary(init_bytes)).await.is_err() {
+                                    return;
+                                }
+                                sent_init = true;
+                                for (seq, seg) in cached_gop {
+                                    last_sent_seq = Some(seq);
+                                    if tx_mse.send(Message::Binary(seg)).await.is_err() {
+                                        return;
                                     }
-                                let cached_ps = vtrack.get_param_sets_data();
-                                if depacketizer.vps.is_none() {
-                                    depacketizer.vps = cached_ps.h265_vps;
                                 }
-                                if depacketizer.sps.is_none() {
-                                    depacketizer.sps = cached_ps.h265_sps;
-                                }
-                                if depacketizer.pps.is_none() {
-                                    depacketizer.pps = cached_ps.h265_pps;
-                                }
+                            }
 
-                                while rx.try_recv().is_ok() {}
-                                let mut initial_packets = std::collections::VecDeque::from(vtrack.get_gop_packets());
-
-                                loop {
-                                    let packet = if let Some(p) = initial_packets.pop_front() {
-                                        p
-                                    } else {
-                                        match rx.recv().await {
-                                            Ok(p) => p,
-                                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                                tracing::warn!(stream = %stream_name, lagged = n, "MSE H.265 receiver lagged; resetting depacketizer");
-                                                depacketizer.reset();
-                                                continue;
-                                            }
-                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            loop {
+                                match rx.recv().await {
+                                    Ok(frame) => {
+                                        if let Some(last) = last_sent_seq
+                                            && frame.seq.wrapping_sub(last) as i32 <= 0
+                                        {
+                                            continue;
                                         }
-                                    };
-
-                                    let mut frame_opt = depacketizer.feed_packet(&packet);
-                                    while let Some((is_keyframe, rtp_ts, nalus)) = frame_opt {
                                         if !sent_init {
-                                            if !is_keyframe {
-                                                frame_opt = depacketizer.pop_frame();
+                                            if !frame.is_keyframe {
                                                 continue;
                                             }
-                                            if let (Some(vps), Some(sps), Some(pps)) = (&depacketizer.vps, &depacketizer.sps, &depacketizer.pps) {
-                                                let (w, h, _) = crate::mp4::parse_h265_sps(sps);
-                                                let init_seg = crate::mp4::make_h265_init_segment(vps, sps, pps, w, h);
-                                                if tx_mse.send(Message::Binary(init_seg.into())).await.is_err() {
+                                            let init_opt = broadcaster.init_segment.read().unwrap().clone();
+                                            if let Some(init_bytes) = init_opt {
+                                                if tx_mse.send(Message::Binary(init_bytes)).await.is_err() {
                                                     break;
                                                 }
                                                 sent_init = true;
                                             } else {
-                                                frame_opt = depacketizer.pop_frame();
                                                 continue;
                                             }
                                         }
-
-                                        let duration = if let Some(last) = last_rtp_ts {
-                                            rtp_ts.wrapping_sub(last).max(1000).min(90000)
-                                        } else {
-                                            3000
-                                        };
-                                        last_rtp_ts = Some(rtp_ts);
-
-                                        let media_seg = crate::mp4::make_h264_media_segment(seq, base_pts, duration, is_keyframe, &nalus);
-                                        seq = seq.wrapping_add(1);
-                                        base_pts += duration as u64;
-
-                                        if tx_mse.send(Message::Binary(media_seg.into())).await.is_err() {
+                                        last_sent_seq = Some(frame.seq);
+                                        if tx_mse.send(Message::Binary(frame.data)).await.is_err() {
                                             break;
                                         }
-
-                                        frame_opt = depacketizer.pop_frame();
                                     }
-                                }
-                            } else {
-                                let mut depacketizer = crate::mp4::H264RtpDepacketizer::new();
-
-                                // Pre-load SPS / PPS from track SDP fmtp or cached in-band parameter sets
-                                if let Some(ref fmtp) = vtrack.codec.fmtp
-                                    && let Some((sps, pps)) = crate::webrtc::extract_h264_sps_pps(fmtp) {
-                                        depacketizer.sps = Some(sps);
-                                        depacketizer.pps = Some(pps);
+                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                        tracing::warn!(stream = %stream_name, lagged = n, "MSE client lagged; waiting for next keyframe");
+                                        last_sent_seq = None;
                                     }
-                                let cached_ps = vtrack.get_param_sets_data();
-                                if depacketizer.sps.is_none() {
-                                    depacketizer.sps = cached_ps.h264_sps;
-                                }
-                                if depacketizer.pps.is_none() {
-                                    depacketizer.pps = cached_ps.h264_pps;
-                                }
-
-                                while rx.try_recv().is_ok() {}
-                                let mut initial_packets = std::collections::VecDeque::from(vtrack.get_gop_packets());
-
-                                loop {
-                                    let packet = if let Some(p) = initial_packets.pop_front() {
-                                        p
-                                    } else {
-                                        match rx.recv().await {
-                                            Ok(p) => p,
-                                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                                tracing::warn!(stream = %stream_name, lagged = n, "MSE receiver lagged; resetting depacketizer");
-                                                depacketizer.reset();
-                                                continue;
-                                            }
-                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                        }
-                                    };
-
-                                    let mut frame_opt = depacketizer.feed_packet(&packet);
-                                    while let Some((is_keyframe, rtp_ts, nalus)) = frame_opt {
-                                        if !sent_init {
-                                            // Gate initial playback on a keyframe
-                                            if !is_keyframe {
-                                                frame_opt = depacketizer.pop_frame();
-                                                continue;
-                                            }
-
-                                            if let (Some(sps), Some(pps)) = (&depacketizer.sps, &depacketizer.pps) {
-                                                let (w, h) = crate::mp4::parse_h264_sps_dimensions(sps);
-                                                let init_seg = crate::mp4::make_h264_init_segment(sps, pps, w, h);
-                                                if tx_mse.send(Message::Binary(init_seg.into())).await.is_err() {
-                                                    break;
-                                                }
-                                                sent_init = true;
-                                            } else {
-                                                frame_opt = depacketizer.pop_frame();
-                                                continue;
-                                            }
-                                        }
-
-                                        let duration = if let Some(last) = last_rtp_ts {
-                                            rtp_ts.wrapping_sub(last).max(1000).min(90000)
-                                        } else {
-                                            3000
-                                        };
-                                        last_rtp_ts = Some(rtp_ts);
-
-                                        let media_seg = crate::mp4::make_h264_media_segment(seq, base_pts, duration, is_keyframe, &nalus);
-                                        seq = seq.wrapping_add(1);
-                                        base_pts += duration as u64;
-
-                                        if tx_mse.send(Message::Binary(media_seg.into())).await.is_err() {
-                                            break;
-                                        }
-
-                                        frame_opt = depacketizer.pop_frame();
-                                    }
+                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                 }
                             }
                         }));

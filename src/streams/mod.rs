@@ -6,12 +6,26 @@ use anyhow::Result;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use tokio::process::Child;
 use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 use tracing::{debug, info};
+
+#[derive(Clone, Debug)]
+pub struct MseFrame {
+    pub seq: u32,
+    pub is_keyframe: bool,
+    pub data: Bytes,
+}
+
+pub struct MseBroadcaster {
+    pub is_hevc: bool,
+    pub init_segment: Arc<std::sync::RwLock<Option<Bytes>>>,
+    pub gop_segments: Arc<std::sync::RwLock<Vec<(u32, Bytes)>>>,
+    pub tx: broadcast::Sender<MseFrame>,
+}
 
 pub struct ActiveProducer {
     pub source: String,
@@ -30,11 +44,13 @@ pub struct Stream {
     pub tracks: RwLock<Vec<Arc<Track>>>,
     track_count_tx: watch::Sender<usize>,
     pub producer: Mutex<Option<ActiveProducer>>,
+    pub has_producer: AtomicBool,
     pub bytes_recv: AtomicU64,
     pub packets_recv: AtomicU64,
     pub backchannel: Mutex<Option<Arc<crate::backchannel::BackchannelSession>>>,
     pub opus_track: Arc<Mutex<Option<Arc<Track>>>>,
-    pub mjpeg_broadcaster: Arc<Mutex<Option<broadcast::Sender<Bytes>>>>,
+    pub mjpeg_broadcaster: Arc<std::sync::Mutex<Option<broadcast::Sender<Bytes>>>>,
+    pub mse_broadcaster: Arc<std::sync::Mutex<Option<Arc<MseBroadcaster>>>>,
 }
 
 /// Pick the primary media producer source from a stream's configured sources.
@@ -83,11 +99,13 @@ impl Stream {
             tracks: RwLock::new(Vec::new()),
             track_count_tx,
             producer: Mutex::new(None),
+            has_producer: AtomicBool::new(false),
             bytes_recv: AtomicU64::new(0),
             packets_recv: AtomicU64::new(0),
             backchannel: Mutex::new(None),
             opus_track: Arc::new(Mutex::new(None)),
-            mjpeg_broadcaster: Arc::new(Mutex::new(None)),
+            mjpeg_broadcaster: Arc::new(std::sync::Mutex::new(None)),
+            mse_broadcaster: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -142,8 +160,8 @@ impl Stream {
         drop(tracks);
         let mut opus = self.opus_track.lock().await;
         *opus = None;
-        let mut mjpeg = self.mjpeg_broadcaster.lock().await;
-        *mjpeg = None;
+        *self.mjpeg_broadcaster.lock().unwrap() = None;
+        *self.mse_broadcaster.lock().unwrap() = None;
         let _ = self.track_count_tx.send_replace(len);
     }
 
@@ -156,8 +174,8 @@ impl Stream {
         drop(tracks);
         let mut opus = self.opus_track.lock().await;
         *opus = None;
-        let mut mjpeg = self.mjpeg_broadcaster.lock().await;
-        *mjpeg = None;
+        *self.mjpeg_broadcaster.lock().unwrap() = None;
+        *self.mse_broadcaster.lock().unwrap() = None;
         let _ = self.track_count_tx.send_replace(0);
     }
 
@@ -171,8 +189,11 @@ impl Stream {
         if let Some(ref opus) = *self.opus_track.lock().await {
             count += opus.consumer_count();
         }
-        if let Some(ref mjpeg) = *self.mjpeg_broadcaster.lock().await {
+        if let Some(ref mjpeg) = *self.mjpeg_broadcaster.lock().unwrap() {
             count += mjpeg.receiver_count();
+        }
+        if let Some(ref mse) = *self.mse_broadcaster.lock().unwrap() {
+            count += mse.tx.receiver_count();
         }
         count
     }
@@ -255,6 +276,7 @@ impl Stream {
 
             let mut rx = source_audio_track.subscribe();
             let mut idle_ticks = 0;
+            let mut opus_packets = Vec::with_capacity(4);
 
             loop {
                 // If no viewers are listening to this Opus track for ~5 seconds, shut down worker to save CPU
@@ -270,8 +292,9 @@ impl Stream {
 
                 match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
                     Ok(Ok(packet)) => {
-                        let opus_packets = transcoder.process_packet(&packet);
-                        for opus_pkt in opus_packets {
+                        opus_packets.clear();
+                        transcoder.process_packet_into(&packet, &mut opus_packets);
+                        for opus_pkt in opus_packets.drain(..) {
                             track_for_worker.send(opus_pkt);
                         }
                     }
@@ -306,7 +329,7 @@ impl Stream {
         rtsp_port: u16,
         ffmpeg: &FfmpegManager,
     ) -> Option<broadcast::Sender<Bytes>> {
-        let mut guard = self.mjpeg_broadcaster.lock().await;
+        let mut guard = self.mjpeg_broadcaster.lock().unwrap();
         if let Some(ref sender) = *guard {
             if sender.receiver_count() > 0 {
                 return Some(sender.clone());
@@ -330,6 +353,7 @@ impl Stream {
         let (tx, _rx) = broadcast::channel::<Bytes>(16);
         let tx_clone = tx.clone();
         *guard = Some(tx.clone());
+        drop(guard);
 
         let stream_name = self.name.clone();
         let slot = Arc::clone(&self.mjpeg_broadcaster);
@@ -418,12 +442,269 @@ impl Stream {
             }
 
             let _ = child.kill().await;
-            let mut guard = slot.lock().await;
+            let mut guard = slot.lock().unwrap();
             *guard = None;
             info!(stream = %stream_name, "Shared MJPEG broadcaster worker terminated and slot cleared");
         });
 
         Some(tx)
+    }
+
+    /// Get or dynamically spawn a shared in-process MSE fMP4 broadcaster for a video track.
+    pub fn get_or_create_mse_broadcaster(
+        self: &Arc<Self>,
+        vtrack: Arc<Track>,
+        is_hevc: bool,
+    ) -> Arc<MseBroadcaster> {
+        let mut guard = self.mse_broadcaster.lock().unwrap();
+        if let Some(ref existing) = *guard
+            && existing.is_hevc == is_hevc
+            && existing.tx.receiver_count() > 0
+        {
+            return Arc::clone(existing);
+        }
+
+        let (tx, _rx) = broadcast::channel::<MseFrame>(64);
+        let init_segment = Arc::new(std::sync::RwLock::new(None));
+        let gop_segments = Arc::new(std::sync::RwLock::new(Vec::with_capacity(64)));
+        let broadcaster = Arc::new(MseBroadcaster {
+            is_hevc,
+            init_segment: Arc::clone(&init_segment),
+            gop_segments: Arc::clone(&gop_segments),
+            tx: tx.clone(),
+        });
+        *guard = Some(Arc::clone(&broadcaster));
+        drop(guard);
+
+        let stream_name = self.name.clone();
+        let slot = Arc::clone(&self.mse_broadcaster);
+        let broadcaster_weak = Arc::downgrade(&broadcaster);
+
+        tokio::spawn(async move {
+            info!(stream = %stream_name, is_hevc = is_hevc, "Starting shared pure-Rust MSE fMP4 broadcaster");
+            let mut rx = vtrack.subscribe();
+            let mut sent_init = false;
+            let mut seq = 1u32;
+            let mut base_pts = 0u64;
+            let mut last_rtp_ts: Option<u32> = None;
+            let mut idle_seconds = 0u32;
+            let mut idle_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + tokio::time::Duration::from_secs(1),
+                tokio::time::Duration::from_secs(1),
+            );
+            idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            if is_hevc {
+                let mut depacketizer = crate::mp4::H265RtpDepacketizer::new();
+                if let Some(ref fmtp) = vtrack.codec.fmtp
+                    && let Some((vps, sps, pps)) = crate::webrtc::extract_h265_vps_sps_pps(fmtp)
+                {
+                    depacketizer.vps = Some(vps);
+                    depacketizer.sps = Some(sps);
+                    depacketizer.pps = Some(pps);
+                }
+                let (tv, ts, tp) = vtrack.get_h265_vps_sps_pps();
+                if depacketizer.vps.is_none() {
+                    depacketizer.vps = tv;
+                }
+                if depacketizer.sps.is_none() {
+                    depacketizer.sps = ts;
+                }
+                if depacketizer.pps.is_none() {
+                    depacketizer.pps = tp;
+                }
+
+                while rx.try_recv().is_ok() {}
+                let mut initial_packets = std::collections::VecDeque::from(vtrack.get_gop_packets());
+
+                loop {
+                    let packet = if let Some(p) = initial_packets.pop_front() {
+                        p
+                    } else {
+                        tokio::select! {
+                            res = rx.recv() => match res {
+                                Ok(p) => p,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    tracing::warn!(stream = %stream_name, lagged = n, "MSE H.265 broadcaster lagged; resetting depacketizer");
+                                    depacketizer.reset();
+                                    gop_segments.write().unwrap().clear();
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            },
+                            _ = idle_tick.tick() => {
+                                if tx.receiver_count() == 0 {
+                                    idle_seconds += 1;
+                                    if idle_seconds >= 8 {
+                                        info!(stream = %stream_name, "No active MSE consumers for 8s, stopping shared broadcaster");
+                                        break;
+                                    }
+                                } else {
+                                    idle_seconds = 0;
+                                }
+                                continue;
+                            }
+                        }
+                    };
+
+                    let mut frame_opt = depacketizer.feed_packet(&packet);
+                    while let Some((is_keyframe, rtp_ts, nalus)) = frame_opt {
+                        if !sent_init {
+                            if !is_keyframe {
+                                frame_opt = depacketizer.pop_frame();
+                                continue;
+                            }
+                            if let (Some(vps), Some(sps), Some(pps)) = (&depacketizer.vps, &depacketizer.sps, &depacketizer.pps) {
+                                let (w, h, _) = crate::mp4::parse_h265_sps(sps);
+                                let init_bytes = Bytes::from(crate::mp4::make_h265_init_segment(vps, sps, pps, w, h));
+                                *init_segment.write().unwrap() = Some(init_bytes);
+                                sent_init = true;
+                            } else {
+                                frame_opt = depacketizer.pop_frame();
+                                continue;
+                            }
+                        }
+
+                        let duration = if let Some(last) = last_rtp_ts {
+                            rtp_ts.wrapping_sub(last).clamp(1000, 90000)
+                        } else {
+                            3000
+                        };
+                        last_rtp_ts = Some(rtp_ts);
+
+                        let cur_seq = seq;
+                        let media_seg = Bytes::from(crate::mp4::make_h264_media_segment(cur_seq, base_pts, duration, is_keyframe, &nalus));
+                        seq = seq.wrapping_add(1);
+                        base_pts += duration as u64;
+
+                        {
+                            let mut gop = gop_segments.write().unwrap();
+                            if is_keyframe {
+                                gop.clear();
+                                gop.push((cur_seq, media_seg.clone()));
+                            } else if !gop.is_empty() && gop.len() < 256 {
+                                gop.push((cur_seq, media_seg.clone()));
+                            }
+                        }
+                        let _ = tx.send(MseFrame {
+                            seq: cur_seq,
+                            is_keyframe,
+                            data: media_seg,
+                        });
+
+                        frame_opt = depacketizer.pop_frame();
+                    }
+                }
+            } else {
+                let mut depacketizer = crate::mp4::H264RtpDepacketizer::new();
+                if let Some(ref fmtp) = vtrack.codec.fmtp
+                    && let Some((sps, pps)) = crate::webrtc::extract_h264_sps_pps(fmtp)
+                {
+                    depacketizer.sps = Some(sps);
+                    depacketizer.pps = Some(pps);
+                }
+                let (ts, tp) = vtrack.get_h264_sps_pps();
+                if depacketizer.sps.is_none() {
+                    depacketizer.sps = ts;
+                }
+                if depacketizer.pps.is_none() {
+                    depacketizer.pps = tp;
+                }
+
+                while rx.try_recv().is_ok() {}
+                let mut initial_packets = std::collections::VecDeque::from(vtrack.get_gop_packets());
+
+                loop {
+                    let packet = if let Some(p) = initial_packets.pop_front() {
+                        p
+                    } else {
+                        tokio::select! {
+                            res = rx.recv() => match res {
+                                Ok(p) => p,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    tracing::warn!(stream = %stream_name, lagged = n, "MSE H.264 broadcaster lagged; resetting depacketizer");
+                                    depacketizer.reset();
+                                    gop_segments.write().unwrap().clear();
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            },
+                            _ = idle_tick.tick() => {
+                                if tx.receiver_count() == 0 {
+                                    idle_seconds += 1;
+                                    if idle_seconds >= 8 {
+                                        info!(stream = %stream_name, "No active MSE consumers for 8s, stopping shared broadcaster");
+                                        break;
+                                    }
+                                } else {
+                                    idle_seconds = 0;
+                                }
+                                continue;
+                            }
+                        }
+                    };
+
+                    let mut frame_opt = depacketizer.feed_packet(&packet);
+                    while let Some((is_keyframe, rtp_ts, nalus)) = frame_opt {
+                        if !sent_init {
+                            if !is_keyframe {
+                                frame_opt = depacketizer.pop_frame();
+                                continue;
+                            }
+                            if let (Some(sps), Some(pps)) = (&depacketizer.sps, &depacketizer.pps) {
+                                let (w, h) = crate::mp4::parse_h264_sps_dimensions(sps);
+                                let init_bytes = Bytes::from(crate::mp4::make_h264_init_segment(sps, pps, w, h));
+                                *init_segment.write().unwrap() = Some(init_bytes);
+                                sent_init = true;
+                            } else {
+                                frame_opt = depacketizer.pop_frame();
+                                continue;
+                            }
+                        }
+
+                        let duration = if let Some(last) = last_rtp_ts {
+                            rtp_ts.wrapping_sub(last).clamp(1000, 90000)
+                        } else {
+                            3000
+                        };
+                        last_rtp_ts = Some(rtp_ts);
+
+                        let cur_seq = seq;
+                        let media_seg = Bytes::from(crate::mp4::make_h264_media_segment(cur_seq, base_pts, duration, is_keyframe, &nalus));
+                        seq = seq.wrapping_add(1);
+                        base_pts += duration as u64;
+
+                        {
+                            let mut gop = gop_segments.write().unwrap();
+                            if is_keyframe {
+                                gop.clear();
+                                gop.push((cur_seq, media_seg.clone()));
+                            } else if !gop.is_empty() && gop.len() < 256 {
+                                gop.push((cur_seq, media_seg.clone()));
+                            }
+                        }
+                        let _ = tx.send(MseFrame {
+                            seq: cur_seq,
+                            is_keyframe,
+                            data: media_seg,
+                        });
+
+                        frame_opt = depacketizer.pop_frame();
+                    }
+                }
+            }
+
+            let mut guard = slot.lock().unwrap();
+            if let Some(ref cur) = *guard
+                && let Some(this_arc) = broadcaster_weak.upgrade()
+                && Arc::ptr_eq(cur, &this_arc)
+            {
+                *guard = None;
+            }
+            info!(stream = %stream_name, "Shared MSE fMP4 broadcaster terminated");
+        });
+
+        broadcaster
     }
 
     /// Ensure that a producer is actively running for this stream
@@ -457,6 +738,7 @@ impl Stream {
                 child: None,
                 cancel_tx: Some(cancel_tx),
             });
+            self.has_producer.store(true, Ordering::Relaxed);
 
             return Ok(());
         }
@@ -470,6 +752,7 @@ impl Stream {
             child: Some(child),
             cancel_tx: None,
         });
+        self.has_producer.store(true, Ordering::Relaxed);
 
         Ok(())
     }
@@ -487,8 +770,9 @@ impl Stream {
                 let _ = child.kill().await;
             }
         }
-        let mut mjpeg = self.mjpeg_broadcaster.lock().await;
-        *mjpeg = None;
+        self.has_producer.store(false, Ordering::Relaxed);
+        *self.mjpeg_broadcaster.lock().unwrap() = None;
+        *self.mse_broadcaster.lock().unwrap() = None;
     }
 
     /// Generate SDP string for RTSP DESCRIBE
@@ -579,12 +863,16 @@ impl Stream {
         }
 
         let mjpeg_consumers = {
-            let guard = self.mjpeg_broadcaster.lock().await;
+            let guard = self.mjpeg_broadcaster.lock().unwrap();
             guard.as_ref().map(|s| s.receiver_count()).unwrap_or(0)
         };
-        total_consumers += mjpeg_consumers;
+        let mse_consumers = {
+            let guard = self.mse_broadcaster.lock().unwrap();
+            guard.as_ref().map(|b| b.tx.receiver_count()).unwrap_or(0)
+        };
+        total_consumers += mjpeg_consumers + mse_consumers;
 
-        let is_active = self.producer.lock().await.is_some() || mjpeg_consumers > 0;
+        let is_active = self.has_producer.load(Ordering::Relaxed) || mjpeg_consumers > 0 || mse_consumers > 0;
 
         StreamInfo {
             name: self.name.clone(),
@@ -616,12 +904,16 @@ impl Stream {
         }
 
         let mjpeg_consumers = {
-            let guard = self.mjpeg_broadcaster.lock().await;
+            let guard = self.mjpeg_broadcaster.lock().unwrap();
             guard.as_ref().map(|s| s.receiver_count()).unwrap_or(0)
         };
-        total_consumers += mjpeg_consumers;
+        let mse_consumers = {
+            let guard = self.mse_broadcaster.lock().unwrap();
+            guard.as_ref().map(|b| b.tx.receiver_count()).unwrap_or(0)
+        };
+        total_consumers += mjpeg_consumers + mse_consumers;
 
-        let is_active = self.producer.lock().await.is_some() || !tracks.is_empty() || mjpeg_consumers > 0;
+        let is_active = self.has_producer.load(Ordering::Relaxed) || !tracks.is_empty() || mjpeg_consumers > 0 || mse_consumers > 0;
         let source_url = self.sources.first().cloned().unwrap_or_else(|| "unknown".to_string());
 
         let mut producers = Vec::new();
@@ -887,7 +1179,7 @@ mod tests {
         let (tx, rx) = broadcast::channel(16);
         drop(rx); // Drop initial receiver so receiver_count is 0
         {
-            let mut guard = stream.mjpeg_broadcaster.lock().await;
+            let mut guard = stream.mjpeg_broadcaster.lock().unwrap();
             *guard = Some(tx.clone());
         }
 
