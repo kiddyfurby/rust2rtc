@@ -3,8 +3,7 @@
 use crate::core::{Codec, RtpPacket};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use opus_pure::multistream::OpusMSEncoder;
-use opus_pure::Application;
+use opus_pure::{Application, OpusEncoder};
 use symphonia_codec_aac::AacDecoder;
 use symphonia_core::audio::{Audio, GenericAudioBufferRef};
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
@@ -17,8 +16,10 @@ pub struct AudioTranscoder {
     source_codec: String,
     source_rate: u32,
     source_channels: usize,
+    enc_rate: u32,
+    enc_channels: usize,
     aac_decoder: Option<AacDecoder>,
-    opus_encoder: OpusMSEncoder,
+    opus_encoder: OpusEncoder,
     decode_scratch: Vec<f32>,
     pcm_buffer: Vec<f32>,
     out_seq: u16,
@@ -62,10 +63,16 @@ impl AudioTranscoder {
             None
         };
 
-        // Standard WebRTC Opus encoder: 48000 Hz, 2 channels (stereo), family 0
-        let mut opus_encoder = OpusMSEncoder::new(48000, 2, 0, Application::Voip)
+        // Encode natively at the camera's rate/channels when Opus supports it directly
+        // (avoids 6x upsampling and stereo duplication for mono 8kHz/16kHz cameras).
+        let enc_channels = source_channels.clamp(1, 2);
+        let enc_rate = match source_rate {
+            8000 | 12000 | 16000 | 24000 | 48000 => source_rate,
+            _ => 48000,
+        };
+        let mut opus_encoder = OpusEncoder::new(enc_rate as i32, enc_channels, Application::Voip)
             .map_err(|e| anyhow::anyhow!("Failed to initialize pure-Rust Opus encoder: {:?}", e))?;
-        opus_encoder.set_bitrate(48000);
+        opus_encoder.bitrate_bps = if enc_channels == 1 { 32000 } else { 48000 };
 
         let out_ssrc = rand::random_u32();
 
@@ -73,18 +80,24 @@ impl AudioTranscoder {
             codec = %name_upper,
             rate = source_rate,
             channels = source_channels,
-            "Native in-process audio transcoder initialized ({} -> Opus 48kHz)",
-            name_upper
+            enc_rate = enc_rate,
+            enc_channels = enc_channels,
+            "Native in-process audio transcoder initialized ({} -> Opus {}Hz {}ch)",
+            name_upper,
+            enc_rate,
+            enc_channels
         );
 
         Ok(Self {
             source_codec: name_upper,
             source_rate,
             source_channels,
+            enc_rate,
+            enc_channels,
             aac_decoder,
             opus_encoder,
             decode_scratch: Vec::with_capacity(2048),
-            pcm_buffer: Vec::with_capacity(3840),
+            pcm_buffer: Vec::with_capacity(4096),
             out_seq: 0,
             out_ts: 0,
             out_ssrc,
@@ -94,12 +107,19 @@ impl AudioTranscoder {
 
     /// Process an incoming RTP packet (AAC, PCMU, PCMA) and output Opus RTP packets (20ms frames)
     pub fn process_packet(&mut self, packet: &RtpPacket) -> Vec<RtpPacket> {
+        let mut out = Vec::new();
+        self.process_packet_into(packet, &mut out);
+        out
+    }
+
+    /// Process an incoming RTP packet into a caller-reused output vector.
+    pub fn process_packet_into(&mut self, packet: &RtpPacket, output_packets: &mut Vec<RtpPacket>) {
         let payload = packet.payload();
         if payload.is_empty() {
-            return Vec::new();
+            return;
         }
 
-        // Synchronize Opus RTP timestamp with camera's audio clock
+        // Synchronize Opus RTP timestamp with camera's 48kHz RTP audio clock
         let packet_ts_48k = if self.source_rate > 0 {
             (packet.timestamp as u64 * 48000 / self.source_rate as u64) as u32
         } else {
@@ -125,30 +145,40 @@ impl AudioTranscoder {
         } else if self.source_codec.contains("PCMA") {
             decode_pcma_payload_into(payload, &mut self.decode_scratch);
         } else {
-            return Vec::new();
+            return;
         }
 
         if self.decode_scratch.is_empty() {
-            return Vec::new();
+            return;
         }
 
-        // Resample decoded floats to 48000 Hz stereo
-        resample_to_48k_stereo(
-            &self.decode_scratch,
-            self.source_rate,
-            self.source_channels,
-            &mut self.pcm_buffer,
-        );
+        // Fast-path when source rate & channels already match encoder configuration
+        if self.source_rate == self.enc_rate && self.source_channels == self.enc_channels {
+            self.pcm_buffer.extend_from_slice(&self.decode_scratch);
+        } else {
+            resample_audio(
+                &self.decode_scratch,
+                self.source_rate,
+                self.source_channels,
+                self.enc_rate,
+                self.enc_channels,
+                &mut self.pcm_buffer,
+            );
+        }
 
-        let mut output_packets = Vec::new();
         let mut opus_out = [0u8; 1000];
 
-        // 20ms at 48000Hz stereo = 960 frames * 2 channels = 1920 floats
-        const FRAME_SIZE: usize = 960;
-        const SAMPLES_PER_FRAME: usize = FRAME_SIZE * 2;
+        // 20ms frame at enc_rate (RTP clock for Opus is always 48kHz = 960 ticks per 20ms)
+        let frame_size = (self.enc_rate / 50) as usize;
+        let samples_per_frame = frame_size * self.enc_channels;
+        let mut offset = 0usize;
 
-        while self.pcm_buffer.len() >= SAMPLES_PER_FRAME {
-            match self.opus_encoder.encode(&self.pcm_buffer[..SAMPLES_PER_FRAME], FRAME_SIZE, &mut opus_out) {
+        while offset + samples_per_frame <= self.pcm_buffer.len() {
+            match self.opus_encoder.encode(
+                &self.pcm_buffer[offset..offset + samples_per_frame],
+                frame_size,
+                &mut opus_out,
+            ) {
                 Ok(encoded_bytes) => {
                     let rtp = RtpPacket::create(
                         111, // Opus standard payload type
@@ -161,17 +191,19 @@ impl AudioTranscoder {
                     output_packets.push(rtp);
 
                     self.out_seq = self.out_seq.wrapping_add(1);
-                    self.out_ts = self.out_ts.wrapping_add(FRAME_SIZE as u32);
+                    self.out_ts = self.out_ts.wrapping_add(960);
                 }
                 Err(e) => {
                     warn!("Opus encode error: {:?}", e);
                 }
             }
 
-            self.pcm_buffer.drain(..SAMPLES_PER_FRAME);
+            offset += samples_per_frame;
         }
 
-        output_packets
+        if offset > 0 {
+            self.pcm_buffer.drain(..offset);
+        }
     }
 }
 
@@ -287,6 +319,72 @@ const fn alaw_to_pcm(a: u8) -> i16 {
         -sample
     } else {
         sample
+    }
+}
+
+/// Resample input audio to target sample rate and channel count via linear interpolation.
+fn resample_audio(
+    input: &[f32],
+    in_rate: u32,
+    in_channels: usize,
+    out_rate: u32,
+    out_channels: usize,
+    output_buf: &mut Vec<f32>,
+) {
+    if out_rate == 48000 && out_channels == 2 {
+        resample_to_48k_stereo(input, in_rate, in_channels, output_buf);
+        return;
+    }
+    if input.is_empty() || in_rate == 0 || in_channels == 0 || out_rate == 0 || out_channels == 0 {
+        return;
+    }
+    let in_frames = input.len() / in_channels;
+    if in_frames == 0 {
+        return;
+    }
+    let out_frames = ((in_frames as u64 * out_rate as u64) / in_rate as u64) as usize;
+    output_buf.reserve(out_frames * out_channels);
+    let step = in_rate as f64 / out_rate as f64;
+
+    if out_channels == 1 && in_channels == 1 {
+        for i in 0..out_frames {
+            let src_pos = i as f64 * step;
+            let idx0 = src_pos as usize;
+            let frac = (src_pos - idx0 as f64) as f32;
+            let idx1 = (idx0 + 1).min(in_frames - 1);
+            let s0 = input[idx0];
+            let s1 = input[idx1];
+            output_buf.push(s0 + frac * (s1 - s0));
+        }
+    } else if out_channels == 1 && in_channels >= 2 {
+        for i in 0..out_frames {
+            let src_pos = i as f64 * step;
+            let idx0 = src_pos as usize;
+            let frac = (src_pos - idx0 as f64) as f32;
+            let idx1 = (idx0 + 1).min(in_frames - 1);
+            let s0 = (input[idx0 * in_channels] + input[idx0 * in_channels + 1]) * 0.5;
+            let s1 = (input[idx1 * in_channels] + input[idx1 * in_channels + 1]) * 0.5;
+            output_buf.push(s0 + frac * (s1 - s0));
+        }
+    } else {
+        for i in 0..out_frames {
+            let src_pos = i as f64 * step;
+            let idx0 = src_pos as usize;
+            let frac = (src_pos - idx0 as f64) as f32;
+            let idx1 = (idx0 + 1).min(in_frames - 1);
+            let c0 = input[idx0 * in_channels];
+            let c1 = input[idx1 * in_channels];
+            let left = c0 + frac * (c1 - c0);
+            let right = if in_channels >= 2 {
+                let r0 = input[idx0 * in_channels + 1];
+                let r1 = input[idx1 * in_channels + 1];
+                r0 + frac * (r1 - r0)
+            } else {
+                left
+            };
+            output_buf.push(left);
+            output_buf.push(right);
+        }
     }
 }
 
@@ -715,5 +813,23 @@ mod tests {
         let opus_codec = Codec::new_opus();
         let opus_dec = CameraAudioDecoder::new(&opus_codec);
         assert!(opus_dec.is_ok());
+    }
+
+    #[test]
+    fn test_opus_transcoder_native_mono_16k_aac() {
+        let codec = Codec::new_aac(); // 16kHz, 1 channel
+        let transcoder = AudioTranscoder::new(&codec).expect("transcoder init");
+        assert_eq!(transcoder.enc_rate, 16000);
+        assert_eq!(transcoder.enc_channels, 1);
+
+        // Verify native 8kHz mono PCMU also encodes cleanly without upsampling
+        let pcmu = Codec::new_pcmu();
+        let mut pcmu_tc = AudioTranscoder::new(&pcmu).expect("pcmu transcoder");
+        assert_eq!(pcmu_tc.enc_rate, 8000);
+        assert_eq!(pcmu_tc.enc_channels, 1);
+        let mut pkts = Vec::new();
+        pcmu_tc.process_packet_into(&RtpPacket::create(0, 1, 0, 1, false, &[0xFF; 320]), &mut pkts);
+        assert_eq!(pkts.len(), 2);
+        assert_eq!(pkts[1].timestamp.wrapping_sub(pkts[0].timestamp), 960);
     }
 }
