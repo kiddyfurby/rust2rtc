@@ -14,7 +14,7 @@ use crate::streams::Stream;
 use anyhow::{bail, Context, Result};
 use media::{MediaDecoder, MediaEvent};
 use proto::{Connection, CLASS_MODERN, MSG_ID_PING, MSG_ID_VIDEO};
-use rtp::{detect_codec, VideoCodec, VideoPacketizer};
+use rtp::{detect_codec, parse_adts, AacPacketizer, VideoCodec, VideoPacketizer};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -250,6 +250,20 @@ impl BaichuanClient {
         let mut decoder = MediaDecoder::new();
         let mut packetizer: Option<VideoPacketizer> = None;
         let mut track: Option<Arc<Track>> = None;
+        let mut tracks: Vec<Arc<Track>> = Vec::new();
+
+        // Audio (BcMedia "05wb" = ADTS AAC): raw AU re-packetized as RFC 3640.
+        let mut aac_packetizer: Option<AacPacketizer> = None;
+        let mut audio_track: Option<Arc<Track>> = None;
+        let mut audio_codec_sample_rate = 0u32;
+        let mut audio_codec_channels = 0u8;
+        let mut warned_adpcm = false;
+
+        /// Replace/add `t` in `tracks` and republish the list on the stream.
+        async fn publish_tracks(stream: &Arc<Stream>, tracks: &mut Vec<Arc<Track>>, t: Arc<Track>) {
+            tracks.push(t);
+            stream.set_tracks(tracks.clone()).await;
+        }
 
         let idle_stop_ticks = idle_stop_ticks(stream.keep_warm_secs);
         let mut idle_keepalives = 0u64;
@@ -311,7 +325,7 @@ impl BaichuanClient {
                                     MediaKind::Video,
                                     Track::DEFAULT_VIDEO_CAPACITY,
                                 ));
-                                stream.set_tracks(vec![Arc::clone(&new_track)]).await;
+                                publish_tracks(stream, &mut tracks, Arc::clone(&new_track)).await;
                                 info!(
                                     stream = %stream.name,
                                     codec = ?codec,
@@ -335,14 +349,59 @@ impl BaichuanClient {
                             }
                         }
                         MediaEvent::Audio { codec, data } => {
-                            // Video-first: audio ingest is not wired into a
-                            // track yet, but parse it so the stream stays in sync.
-                            tracing::trace!(
-                                stream = %stream.name,
-                                codec = %String::from_utf8_lossy(&codec),
-                                bytes = data.len(),
-                                "Baichuan audio frame"
-                            );
+                            // "05wb" = AAC (ADTS), "01wb" = ADPCM (unsupported).
+                            if codec != *b"05wb" {
+                                if !warned_adpcm {
+                                    warned_adpcm = true;
+                                    tracing::warn!(
+                                        stream = %stream.name,
+                                        codec = %String::from_utf8_lossy(&codec),
+                                        "Baichuan audio codec not supported; dropping audio"
+                                    );
+                                }
+                                continue;
+                            }
+                            if data.is_empty() {
+                                continue;
+                            }
+
+                            // (Re)create the audio track when the format changes
+                            // (first frame, or a camera-side codec switch).
+                            let info = parse_adts(&data);
+                            let sample_rate = info.map(|i| i.sample_rate).unwrap_or(16000);
+                            let channels = info.map(|i| i.channels).unwrap_or(1);
+                            if audio_track.is_none() || sample_rate != audio_codec_sample_rate || channels != audio_codec_channels {
+                                let mut codec_cfg = Codec::new_aac();
+                                codec_cfg.clock_rate = sample_rate;
+                                codec_cfg.channels = Some(channels);
+                                if let Some(ref info) = info {
+                                    codec_cfg.fmtp = Some(info.fmtp());
+                                }
+                                let audio_pt = codec_cfg.payload_type;
+                                let new_track = Arc::new(Track::new(
+                                    codec_cfg,
+                                    MediaKind::Audio,
+                                    Track::DEFAULT_AUDIO_CAPACITY,
+                                ));
+                                publish_tracks(stream, &mut tracks, Arc::clone(&new_track)).await;
+                                info!(
+                                    stream = %stream.name,
+                                    sample_rate,
+                                    channels,
+                                    pt = audio_pt,
+                                    "Registered Baichuan AAC audio track"
+                                );
+                                audio_track = Some(new_track);
+                                aac_packetizer = Some(AacPacketizer::new(sample_rate, audio_pt, 0xBA1C_0002));
+                                audio_codec_sample_rate = sample_rate;
+                                audio_codec_channels = channels;
+                            }
+
+                            if let (Some(track), Some(aac)) = (&audio_track, &mut aac_packetizer) {
+                                aac.push_frame(&data, track);
+                                stream.packets_recv.fetch_add(1, Ordering::Relaxed);
+                                stream.bytes_recv.fetch_add(data.len() as u64, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
