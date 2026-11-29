@@ -43,6 +43,8 @@ symphonia-core = "0.6.1"
 symphonia-codec-aac = "0.6.1"
 opus-pure = "0.2.2"
 tokio-tungstenite = "0.26"
+aes = "0.9"
+cfb-mode = "0.9"
 
 [profile.release]
 lto = "fat"

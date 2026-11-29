@@ -1,6 +1,7 @@
 mod api;
 mod audio;
 mod backchannel;
+mod baichuan;
 mod config;
 mod core;
 mod ffmpeg;

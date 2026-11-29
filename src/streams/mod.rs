@@ -720,6 +720,27 @@ impl Stream {
 
         let source = select_primary_source(&self.sources);
 
+        // Native Baichuan producer (Reolink proprietary protocol, port 9000).
+        if source.starts_with("baichuan://") {
+            info!(stream = %self.name, source = %source, "Starting native in-process Baichuan producer");
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let self_clone = Arc::clone(self);
+            let source_clone = source.clone();
+
+            tokio::spawn(async move {
+                crate::baichuan::BaichuanClient::run(source_clone, self_clone, cancel_rx).await;
+            });
+
+            *producer_guard = Some(ActiveProducer {
+                source: source.clone(),
+                child: None,
+                cancel_tx: Some(cancel_tx),
+            });
+            self.has_producer.store(true, Ordering::Relaxed);
+
+            return Ok(());
+        }
+
         let resolved = crate::ffmpeg::resolve_source(source, rtsp_port);
 
         // If source resolves to standard RTSP, ingest natively in-process (zero FFmpeg subprocess)

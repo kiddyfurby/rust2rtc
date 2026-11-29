@@ -325,13 +325,20 @@ impl Track {
                     gop.bytes = 0;
                     self.gop_full.store(false, Ordering::Relaxed);
                     let ps = self.param_sets.read().unwrap();
-                    for ps_pkt in &ps.rtp_packets {
+                    for (i, ps_pkt) in ps.rtp_packets.iter().enumerate() {
                         // Align the param-set RTP timestamp with the keyframe. The cached
                         // STAP-A keeps the timestamp from whenever the SPS/PPS first arrived
                         // (possibly minutes ago); replaying it unchanged in front of a current
                         // keyframe makes consumers see a huge RTP timestamp jump, which
                         // ffmpeg-based consumers "fix" by duplicating frames to fill the gap.
-                        let pkt = align_param_set_timestamp(ps_pkt, packet.timestamp);
+                        // The sequence numbers are re-based relative to the keyframe so the
+                        // replayed stream is contiguous; a sequence gap between the cached
+                        // param sets and the keyframe fragments makes consumers discard the
+                        // first keyframe and wait for the next GOP.
+                        let seq = packet.sequence_number.wrapping_sub(
+                            (ps.rtp_packets.len() - i) as u16,
+                        );
+                        let pkt = align_param_set(ps_pkt, packet.timestamp, seq);
                         gop.bytes += pkt.raw.len();
                         gop.packets.push(pkt);
                     }
@@ -378,12 +385,19 @@ impl Track {
     /// The cached STAP-A carries the RTP timestamp from when the SPS/PPS were
     /// first seen, which can be arbitrarily old. Callers that prepend these
     /// packets before a current keyframe must align the timestamp, otherwise
-    /// consumers observe a large forward jump in the RTP timeline.
-    pub fn get_param_sets_aligned(&self, timestamp: u32) -> Vec<RtpPacket> {
+    /// consumers observe a large forward jump in the RTP timeline. `seq` is
+    /// the sequence number of the anchor (keyframe) packet; the returned
+    /// packets are numbered `seq-1`, `seq-2`, ... so they are contiguous with
+    /// the anchor when prepended.
+    pub fn get_param_sets_aligned(&self, timestamp: u32, seq: u16) -> Vec<RtpPacket> {
         let ps = self.param_sets.read().unwrap();
         ps.rtp_packets
             .iter()
-            .map(|p| align_param_set_timestamp(p, timestamp))
+            .enumerate()
+            .map(|(i, p)| {
+                let s = seq.wrapping_sub((ps.rtp_packets.len() - i) as u16);
+                align_param_set(p, timestamp, s)
+            })
             .collect()
     }
 
@@ -729,14 +743,32 @@ pub fn unpack_h265_ap(payload: &[u8]) -> Vec<Vec<u8>> {
 /// SPS/PPS, which can be minutes old. Consumers prepend it before a current
 /// keyframe, so the timestamp must be aligned to keep the RTP timeline
 /// monotonic across the replay.
+/// Param-set RTP packets with timestamps aligned to `timestamp`.
+///
+/// The cached STAP-A carries the RTP timestamp from when the SPS/PPS were
+/// first seen, which can be arbitrarily old. Callers that prepend these
+/// packets before a current keyframe must align the timestamp, otherwise
+/// consumers observe a large forward jump in the RTP timeline.
 fn align_param_set_timestamp(ps_pkt: &RtpPacket, timestamp: u32) -> RtpPacket {
-    if ps_pkt.timestamp == timestamp {
+    align_param_set(ps_pkt, timestamp, ps_pkt.sequence_number)
+}
+
+/// Param-set RTP packets aligned to an anchor packet: the timestamp matches
+/// the anchor's timestamp and the sequence number is `seq` (callers pass
+/// `anchor.seq - 1` so the replayed stream is contiguous with the keyframe
+/// packets that follow — a stale high/low sequence gap here makes consumers
+/// treat the following keyframe fragments as losses and skip to the next
+/// GOP, adding a full keyframe interval of startup latency).
+fn align_param_set(ps_pkt: &RtpPacket, timestamp: u32, seq: u16) -> RtpPacket {
+    if ps_pkt.timestamp == timestamp && ps_pkt.sequence_number == seq {
         return ps_pkt.clone();
     }
     if ps_pkt.raw.len() >= 12 {
         let mut buf = BytesMut::from(&ps_pkt.raw[..]);
+        buf[2..4].copy_from_slice(&seq.to_be_bytes());
         buf[4..8].copy_from_slice(&timestamp.to_be_bytes());
         return RtpPacket {
+            sequence_number: seq,
             timestamp,
             raw: buf.freeze(),
             ..ps_pkt.clone()
@@ -744,7 +776,7 @@ fn align_param_set_timestamp(ps_pkt: &RtpPacket, timestamp: u32) -> RtpPacket {
     }
     RtpPacket::create(
         ps_pkt.payload_type,
-        ps_pkt.sequence_number,
+        seq,
         timestamp,
         ps_pkt.ssrc,
         ps_pkt.marker,
@@ -970,6 +1002,13 @@ mod tests {
         // The cached STAP-A must carry the keyframe's timestamp, not the
         // timestamp from when the SPS/PPS were first seen (1000).
         assert_eq!(gop[0].timestamp, 3000);
+        // ...and a sequence number contiguous with the keyframe packets:
+        // STAP-A at keyframe_seq - 1, so consumers that replay the cache see
+        // an uninterrupted sequence (a gap here makes them skip the keyframe).
+        assert_eq!(gop[0].sequence_number, 2);
+        assert_eq!(gop[1].sequence_number, 3);
+        assert_eq!(gop[2].sequence_number, 4);
+        assert_eq!(gop[3].sequence_number, 5);
 
         let kf = track.get_keyframe_packets();
         assert_eq!(kf.len(), 2); // STAP-A parameter set + IDR
@@ -983,11 +1022,21 @@ mod tests {
         assert_eq!(gop2.len(), 2); // STAP-A + new IDR
         assert_eq!(gop2[0].timestamp, 12000);
         assert_eq!(gop2[1].timestamp, 12000);
+        // New keyframe rebases the cached STAP-A's sequence number again.
+        assert_eq!(gop2[0].sequence_number, 5);
+        assert_eq!(gop2[1].sequence_number, 6);
 
-        // Aligned param sets follow the requested timestamp
-        let aligned = track.get_param_sets_aligned(12000);
+        // Aligned param sets follow the requested timestamp and rebase the
+        // sequence number relative to the anchor packet (contiguous replay).
+        let aligned = track.get_param_sets_aligned(12000, 42);
         assert_eq!(aligned.len(), 1);
         assert_eq!(aligned[0].timestamp, 12000);
+        assert_eq!(aligned[0].sequence_number, 41);
+        // The rewritten bytes must parse back to the same header fields.
+        assert!(RtpPacket::parse(aligned[0].raw.clone()).is_some());
+        let parsed = RtpPacket::parse(aligned[0].raw.clone()).unwrap();
+        assert_eq!(parsed.sequence_number, 41);
+        assert_eq!(parsed.timestamp, 12000);
     }
 
     #[test]

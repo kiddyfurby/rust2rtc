@@ -335,6 +335,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfb-mode"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac64b0984be8510caae81455ea2c8c23e5af6be61c36129df62f3380d5d64e1f"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1864,10 +1873,12 @@ dependencies = [
 name = "rust2rtc"
 version = "0.9.4"
 dependencies = [
+ "aes",
  "anyhow",
  "axum",
  "base64 0.22.1",
  "bytes",
+ "cfb-mode",
  "chrono",
  "clap",
  "futures-util",

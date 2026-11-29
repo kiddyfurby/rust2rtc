@@ -106,7 +106,7 @@ async fn process_sub_packet<W: tokio::io::AsyncWrite + Unpin>(
                 return Ok(());
             }
             if is_keyframe {
-                for ps_pkt in sub.track.get_param_sets_aligned(packet.timestamp) {
+                for ps_pkt in sub.track.get_param_sets_aligned(packet.timestamp, packet.sequence_number) {
                     write_interleaved_rtp(writer, sub.ch, &ps_pkt.raw).await?;
                 }
                 sub.waiting_for_keyframe = false;
@@ -627,7 +627,7 @@ impl RtspServer {
                                                                 continue;
                                                             }
                                                             if is_keyframe {
-                                                                for ps_pkt in track_clone.get_param_sets_aligned(packet.timestamp) {
+                                                                for ps_pkt in track_clone.get_param_sets_aligned(packet.timestamp, packet.sequence_number) {
                                                                     let _ = tx_clone.send(RtspOutgoing::Rtp(ch, ps_pkt.raw)).await;
                                                                 }
                                                                 waiting_for_keyframe = false;
