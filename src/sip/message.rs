@@ -303,13 +303,24 @@ pub enum VideoCodecKind {
     Jpeg,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SdpDirection {
+    #[default]
+    SendRecv,
+    RecvOnly,
+    SendOnly,
+    Inactive,
+}
+
 /// Helper to parse remote RTP port and host from SDP
 #[derive(Debug, Clone)]
 pub struct SdpMediaInfo {
     pub audio_port: Option<u16>,
     pub audio_payload_types: Vec<u8>,
+    pub audio_direction: SdpDirection,
     pub video_port: Option<u16>,
     pub video_payload_types: Vec<u8>,
+    pub video_direction: SdpDirection,
     pub h264_payload_type: Option<u8>,
     pub jpeg_payload_type: Option<u8>,
     pub l16_payload_type: Option<u8>,
@@ -393,11 +404,20 @@ impl SdpMediaInfo {
 }
 
 pub fn parse_sdp_media(sdp: &str) -> SdpMediaInfo {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Audio,
+        Video,
+        Other,
+    }
+
     let mut info = SdpMediaInfo {
         audio_port: None,
         audio_payload_types: Vec::new(),
+        audio_direction: SdpDirection::SendRecv,
         video_port: None,
         video_payload_types: Vec::new(),
+        video_direction: SdpDirection::SendRecv,
         h264_payload_type: None,
         jpeg_payload_type: None,
         l16_payload_type: None,
@@ -405,6 +425,7 @@ pub fn parse_sdp_media(sdp: &str) -> SdpMediaInfo {
     };
 
     let mut global_c_ip = None;
+    let mut section: Option<Section> = None;
 
     for line in sdp.lines() {
         let line = line.trim();
@@ -414,6 +435,7 @@ pub fn parse_sdp_media(sdp: &str) -> SdpMediaInfo {
                 global_c_ip = Some(ip.to_string());
             }
         } else if let Some(m) = line.strip_prefix("m=audio ") {
+            section = Some(Section::Audio);
             let mut parts = m.split_whitespace();
             let port_str = parts.next().unwrap_or("0");
             if let Ok(p) = port_str.parse::<u16>()
@@ -428,6 +450,7 @@ pub fn parse_sdp_media(sdp: &str) -> SdpMediaInfo {
                 }
             }
         } else if let Some(m) = line.strip_prefix("m=video ") {
+            section = Some(Section::Video);
             let mut parts = m.split_whitespace();
             let port_str = parts.next().unwrap_or("0");
             if let Ok(p) = port_str.parse::<u16>()
@@ -440,6 +463,24 @@ pub fn parse_sdp_media(sdp: &str) -> SdpMediaInfo {
                 if let Ok(pt) = pt_str.parse::<u8>() {
                     info.video_payload_types.push(pt);
                 }
+            }
+        } else if line.starts_with("m=") {
+            section = Some(Section::Other);
+        } else if matches!(line, "a=sendrecv" | "a=recvonly" | "a=sendonly" | "a=inactive") {
+            let dir = match line {
+                "a=recvonly" => SdpDirection::RecvOnly,
+                "a=sendonly" => SdpDirection::SendOnly,
+                "a=inactive" => SdpDirection::Inactive,
+                _ => SdpDirection::SendRecv,
+            };
+            match section {
+                None => {
+                    info.audio_direction = dir;
+                    info.video_direction = dir;
+                }
+                Some(Section::Audio) => info.audio_direction = dir,
+                Some(Section::Video) => info.video_direction = dir,
+                Some(Section::Other) => {}
             }
         } else if let Some(rtpmap) = line.strip_prefix("a=rtpmap:") {
             // e.g. a=rtpmap:103 H264/90000 or a=rtpmap:26 JPEG/90000
@@ -670,5 +711,35 @@ a=sendrecv\r\n";
         assert_eq!(parsed.method, Some(SipMethod::Register));
         assert_eq!(parsed.get_header("Expires"), Some("0"));
         assert!(parsed.get_header("Contact").unwrap().contains("expires=0"));
+    }
+
+    #[test]
+    fn test_parse_sdp_audio_direction() {
+        let sdp_recvonly = "\
+v=0\r\n\
+o=- 1 1 IN IP4 192.0.2.36\r\n\
+s=VoIP Intercom\r\n\
+c=IN IP4 192.0.2.36\r\n\
+t=0 0\r\n\
+m=audio 16384 RTP/AVP 8\r\n\
+a=rtpmap:8 PCMA/8000\r\n\
+a=recvonly\r\n\
+m=video 16386 RTP/AVP 26\r\n\
+a=rtpmap:26 JPEG/90000\r\n\
+a=sendonly\r\n";
+
+        let info = parse_sdp_media(sdp_recvonly);
+        assert_eq!(info.audio_direction, SdpDirection::RecvOnly);
+        assert_eq!(info.video_direction, SdpDirection::SendOnly);
+
+        let sdp_sendrecv = sdp_recvonly.replace("a=recvonly", "a=sendrecv");
+        let info2 = parse_sdp_media(&sdp_sendrecv);
+        assert_eq!(info2.audio_direction, SdpDirection::SendRecv);
+        assert_eq!(info2.video_direction, SdpDirection::SendOnly);
+
+        let sdp_inactive = sdp_recvonly.replace("a=recvonly", "a=inactive");
+        let info3 = parse_sdp_media(&sdp_inactive);
+        assert_eq!(info3.audio_direction, SdpDirection::Inactive);
+        assert_eq!(info3.video_direction, SdpDirection::SendOnly);
     }
 }

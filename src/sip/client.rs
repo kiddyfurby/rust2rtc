@@ -3,9 +3,9 @@
 use super::ha::HaVoipClient;
 use super::message::{
     build_sdp, compute_digest_response, compute_digest_response_qop, extract_param,
-    parse_sdp_media, SipMessage, SipMethod, VideoCodecKind,
+    parse_sdp_media, SdpDirection, SipMessage, SipMethod, VideoCodecKind,
 };
-use super::session::{SipCallSession, SipDialog};
+use super::session::{SipCallSession, SipDialog, TalkArbiter};
 use crate::core::MediaKind;
 use crate::ffmpeg::FfmpegManager;
 use crate::streams::Stream;
@@ -24,6 +24,9 @@ use tracing::{debug, error, info, warn};
 /// terminates the dialog with BYE. Configurable via `sip.max_call_duration_secs`
 /// (global) or `sip.accounts.<name>.max_call_duration_secs` (per-account).
 pub const DEFAULT_MAX_CALL_DURATION_SECS: u64 = 12 * 60 * 60;
+
+/// Maximum concurrent inbound SIP preview/intercom calls per camera account.
+pub const MAX_CONCURRENT_SIP_CALLS: usize = 8;
 
 /// Helper to extract SIP URI and optional tag from headers like `<sip:user@host>;tag=xxx`
 pub fn extract_uri_and_tag(header: &str) -> (String, Option<String>) {
@@ -51,6 +54,14 @@ pub fn extract_uri_and_tag(header: &str) -> (String, Option<String>) {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SipCallInfo {
+    pub call_id: String,
+    pub from: String,
+    pub is_talk_owner: bool,
+    pub video_codec: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SipAccountStatus {
     pub stream: String,
     pub extension: String,
@@ -58,6 +69,9 @@ pub struct SipAccountStatus {
     pub display_name: String,
     pub registered: bool,
     pub in_call: bool,
+    pub active_calls: usize,
+    pub talk_owner: Option<String>,
+    pub calls: Vec<SipCallInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +96,8 @@ pub struct SipCameraAccount {
     stream: Arc<Stream>,
     rtsp_port: u16,
     ffmpeg: Arc<FfmpegManager>,
-    active_call: Arc<Mutex<Option<SipCallSession>>>,
+    active_calls: Arc<Mutex<HashMap<String, SipCallSession>>>,
+    talk_arbiter: Arc<TalkArbiter>,
     pending_responses: Arc<Mutex<HashMap<String, mpsc::Sender<SipMessage>>>>,
     used_extensions: Arc<Mutex<HashSet<String>>>,
     current_extension: Mutex<String>,
@@ -116,13 +131,16 @@ impl SipCameraAccount {
         let local_tag = uuid::Uuid::new_v4().to_string()[..8].to_string();
         let initial_ext = config.extension.clone();
 
+        let talk_arbiter = Arc::new(TalkArbiter::new(Arc::clone(&stream)));
+
         Ok(Self {
             config,
             socket: Arc::new(socket),
             stream,
             rtsp_port,
             ffmpeg,
-            active_call: Arc::new(Mutex::new(None)),
+            active_calls: Arc::new(Mutex::new(HashMap::new())),
+            talk_arbiter,
             pending_responses: Arc::new(Mutex::new(HashMap::new())),
             used_extensions,
             current_extension: Mutex::new(initial_ext),
@@ -136,14 +154,29 @@ impl SipCameraAccount {
 
     pub async fn status(&self) -> SipAccountStatus {
         let ext = self.current_extension.lock().await.clone();
-        let in_call = self.active_call.lock().await.is_some();
+        let talk_owner = self.talk_arbiter.current_owner();
+        let calls_guard = self.active_calls.lock().await;
+        let mut calls: Vec<SipCallInfo> = calls_guard
+            .values()
+            .map(|s| SipCallInfo {
+                call_id: s.call_id.clone(),
+                from: s.from.clone(),
+                is_talk_owner: talk_owner.as_deref() == Some(s.call_id.as_str()),
+                video_codec: s.video_codec.map(|(k, _)| format!("{:?}", k)),
+            })
+            .collect();
+        calls.sort_by(|a, b| a.call_id.cmp(&b.call_id));
+        let active_calls = calls.len();
         SipAccountStatus {
             stream: self.config.stream_name.clone(),
             extension: ext,
             auth_user: self.config.auth_user.clone(),
             display_name: self.config.display_name.clone(),
             registered: self.registered.load(Ordering::Relaxed),
-            in_call,
+            in_call: active_calls > 0,
+            active_calls,
+            talk_owner,
+            calls,
         }
     }
 
@@ -292,8 +325,8 @@ impl SipCameraAccount {
             return Ok(());
         }
 
-        // Terminate any active media session first with BYE
-        let _ = self.hangup().await;
+        // Terminate all active media sessions first with BYE
+        let _ = self.hangup(None).await;
 
         info!(stream = %self.config.stream_name, "Unregistering SIP account (expires=0)");
         let res = self.register_request(0).await;
@@ -334,17 +367,72 @@ impl SipCameraAccount {
         Ok(())
     }
 
-    /// Manually hang up active call on this account and send SIP BYE to peer
-    pub async fn hangup(&self) -> Result<()> {
-        let mut active = self.active_call.lock().await;
-        if let Some(mut session) = active.take() {
+    /// Hang up active SIP call(s) on this account and send SIP BYE to peer(s).
+    /// When `call_id` is `Some`, only that call is terminated; when `None`, all calls are terminated.
+    pub async fn hangup(&self, call_id: Option<&str>) -> Result<()> {
+        if let Some(cid) = call_id {
+            let removed = {
+                let mut active = self.active_calls.lock().await;
+                active.remove(cid)
+            };
+            if let Some(mut session) = removed {
+                if let Some(ref dialog) = session.dialog {
+                    let _ = self.send_bye(dialog).await;
+                }
+                session.stop().await;
+                info!(stream = %self.config.stream_name, call_id = %cid, "Active SIP call hung up");
+            }
+            return Ok(());
+        }
+
+        let drained: Vec<SipCallSession> = {
+            let mut active = self.active_calls.lock().await;
+            active.drain().map(|(_, s)| s).collect()
+        };
+        let count = drained.len();
+        for mut session in drained {
             if let Some(ref dialog) = session.dialog {
                 let _ = self.send_bye(dialog).await;
             }
             session.stop().await;
-            info!(stream = %self.config.stream_name, "Active SIP call hung up");
+        }
+        self.talk_arbiter.release_all().await;
+        if count > 0 {
+            info!(stream = %self.config.stream_name, count = count, "All active SIP calls hung up");
         }
         Ok(())
+    }
+
+    /// Explicitly transfer exclusive two-way audio ownership to the connected call matching `selector`
+    /// (exact `call_id`, or case-insensitive substring of `From` header or peer IP:port).
+    pub async fn takeover(&self, selector: &str) -> Result<String> {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            bail!("Takeover selector (call_id or peer) cannot be empty");
+        }
+        let sel_lower = sel.to_ascii_lowercase();
+        let matched_call_id = {
+            let active = self.active_calls.lock().await;
+            let found = active.get(sel).or_else(|| {
+                active.values().find(|s| {
+                    s.from.to_ascii_lowercase().contains(&sel_lower)
+                        || s.dialog
+                            .as_ref()
+                            .is_some_and(|d| d.peer_addr.to_string().contains(sel))
+                })
+            });
+            let session = found.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No active SIP call matching '{}' on stream '{}'",
+                    sel,
+                    self.config.stream_name
+                )
+            })?;
+            session.set_explicit_muted(false);
+            session.call_id.clone()
+        };
+        self.talk_arbiter.force_claim(&matched_call_id).await;
+        Ok(matched_call_id)
     }
 
     async fn register_request(&self, expires: u32) -> Result<()> {
@@ -630,43 +718,36 @@ impl SipCameraAccount {
         }
     }
 
-    /// Handle incoming call (e.g. from ESPHome intercom dialing doorbell)
-    async fn handle_invite(self: &Arc<Self>, req: SipMessage, peer_addr: SocketAddr) -> Result<()> {
-        let call_id = req.get_header("call-id").unwrap_or("unknown").to_string();
-        info!(
-            call_id = %call_id,
-            from = ?req.get_header("from"),
-            stream = %self.config.stream_name,
-            "Incoming SIP call received"
-        );
-
-        // 0. Check if account is already in an active call
+    /// Helper to extract sprop-parameter-sets from local H.264 video track if available
+    async fn lookup_h264_sprop(&self) -> Option<String> {
+        let tracks = self.stream.get_tracks().await;
+        let vt = tracks
+            .iter()
+            .find(|t| t.kind == MediaKind::Video && t.codec.name.eq_ignore_ascii_case("H264"))?;
+        if let Some(ref fmtp) = vt.codec.fmtp
+            && let Some(pos) = fmtp.find("sprop-parameter-sets=")
         {
-            let active = self.active_call.lock().await;
-            if let Some(ref current) = *active {
-                if current.call_id != call_id {
-                    warn!(
-                        new_call_id = %call_id,
-                        active_call_id = %current.call_id,
-                        stream = %self.config.stream_name,
-                        "Rejecting incoming call with 486 Busy Here: account already in active call"
-                    );
-                    let busy_resp = self.create_reply(&req, 486, "Busy Here");
-                    self.socket.send_to(busy_resp.serialize().as_bytes(), peer_addr).await?;
-                    return Ok(());
-                }
+            let after = &fmtp[pos + "sprop-parameter-sets=".len()..];
+            let val = after.split(';').next().unwrap_or("").trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
             }
         }
+        if let Some(sprop_full) = vt.get_sprop()
+            && let Some(val) = sprop_full.strip_prefix("sprop-parameter-sets=")
+        {
+            return Some(val.to_string());
+        }
+        None
+    }
 
-        // 1. Send 100 Trying
-        let trying = self.create_reply(&req, 100, "Trying");
-        self.socket.send_to(trying.serialize().as_bytes(), peer_addr).await?;
+    /// Handle incoming call (e.g. from ESPHome intercom panel dialing doorbell) or in-dialog re-INVITE
+    async fn handle_invite(self: &Arc<Self>, req: SipMessage, peer_addr: SocketAddr) -> Result<()> {
+        let call_id = req.get_header("call-id").unwrap_or("unknown").to_string();
+        let from_hdr = req.get_header("from").unwrap_or("").to_string();
+        let req_cseq = req.get_cseq().map(|(n, _)| n);
 
-        // 2. Send 180 Ringing
-        let ringing = self.create_reply(&req, 180, "Ringing");
-        self.socket.send_to(ringing.serialize().as_bytes(), peer_addr).await?;
-
-        // 3. Parse SDP Media from caller
+        // Parse SDP media from caller
         let media_info = parse_sdp_media(&req.body);
         let (audio_codec_kind, negotiated_audio_pt) = media_info.preferred_audio_codec();
         let peer_ip = peer_addr.ip().to_string();
@@ -675,34 +756,17 @@ impl SipCameraAccount {
             .clone()
             .unwrap_or_else(|| peer_ip.clone());
 
-        info!(
-            call_id = %call_id,
-            peer = %peer_addr,
-            sdp_ip = %sdp_ip,
-            audio_port = ?media_info.audio_port,
-            video_port = ?media_info.video_port,
-            "Parsed caller SDP media"
-        );
-        debug!(call_id = %call_id, raw_sdp = %req.body, "Full incoming SDP");
+        let remote_audio_opt = media_info
+            .audio_port
+            .and_then(|port| format!("{}:{}", peer_ip, port).parse::<SocketAddr>().ok());
+        let alt_audio_addr = media_info.audio_port.and_then(|port| {
+            if sdp_ip != peer_ip {
+                format!("{}:{}", sdp_ip, port).parse::<SocketAddr>().ok()
+            } else {
+                None
+            }
+        });
 
-        let audio_port = match media_info.audio_port {
-            Some(port) => port,
-            None => bail!("Caller SDP did not specify audio port"),
-        };
-
-        // Prefer the IP from which the SIP INVITE arrived on our LAN, and also mirror to SDP c= IP if different
-        let remote_audio_addr = format!("{}:{}", peer_ip, audio_port).parse::<SocketAddr>()?;
-        let alt_audio_addr = if sdp_ip != peer_ip {
-            format!("{}:{}", sdp_ip, audio_port).parse::<SocketAddr>().ok()
-        } else {
-            None
-        };
-
-        let negotiated_video = media_info.preferred_video_codec();
-        let (negotiated_video_codec, negotiated_video_pt) = match negotiated_video {
-            Some((kind, pt)) => (kind, pt),
-            None => (VideoCodecKind::H264, 96),
-        };
         let remote_video_addr = media_info.video_port.and_then(|p| {
             let ip = if sdp_ip != "0.0.0.0" && !sdp_ip.is_empty() {
                 &sdp_ip
@@ -719,9 +783,181 @@ impl SipCameraAccount {
             }
         });
 
+        // 0. Check if call_id is already active (in-dialog re-INVITE or UDP retransmit) or cap reached
+        enum InviteAction {
+            Existing {
+                local_audio_port: u16,
+                audio_pt: u8,
+                local_video_port: Option<u16>,
+                video_codec: Option<(VideoCodecKind, u8)>,
+                dialog_local_tag: String,
+                is_reinvite: bool,
+                audio_dir: SdpDirection,
+            },
+            Busy,
+            NewCall,
+        }
+
+        let action = {
+            let mut active = self.active_calls.lock().await;
+            if let Some(existing) = active.get_mut(&call_id) {
+                if let Some(ra) = remote_audio_opt {
+                    existing.update_remote_targets(
+                        (ra, alt_audio_addr),
+                        remote_video_addr.map(|rv| (rv, alt_video_addr)),
+                    );
+                }
+                let is_reinvite = match (req_cseq, existing.last_invite_cseq) {
+                    (Some(c), Some(prev)) => c != prev,
+                    _ => false,
+                };
+                if is_reinvite {
+                    existing.last_invite_cseq = req_cseq;
+                    match media_info.audio_direction {
+                        SdpDirection::RecvOnly | SdpDirection::Inactive => {
+                            existing.set_explicit_muted(true);
+                        }
+                        SdpDirection::SendRecv | SdpDirection::SendOnly => {
+                            existing.set_explicit_muted(false);
+                        }
+                    }
+                }
+                InviteAction::Existing {
+                    local_audio_port: existing.local_audio_port,
+                    audio_pt: existing.audio_pt,
+                    local_video_port: existing.local_video_port,
+                    video_codec: existing.video_codec,
+                    dialog_local_tag: existing
+                        .dialog
+                        .as_ref()
+                        .map(|d| d.local_tag.clone())
+                        .unwrap_or_else(|| self.local_tag.clone()),
+                    is_reinvite,
+                    audio_dir: media_info.audio_direction,
+                }
+            } else if active.len() >= MAX_CONCURRENT_SIP_CALLS {
+                InviteAction::Busy
+            } else {
+                InviteAction::NewCall
+            }
+        };
+
+        match action {
+            InviteAction::Busy => {
+                warn!(
+                    new_call_id = %call_id,
+                    stream = %self.config.stream_name,
+                    max = MAX_CONCURRENT_SIP_CALLS,
+                    "Rejecting incoming call with 486 Busy Here: concurrent call limit reached"
+                );
+                let busy_resp = self.create_reply(&req, 486, "Busy Here");
+                self.socket
+                    .send_to(busy_resp.serialize().as_bytes(), peer_addr)
+                    .await?;
+                return Ok(());
+            }
+            InviteAction::Existing {
+                local_audio_port,
+                audio_pt,
+                local_video_port,
+                video_codec,
+                dialog_local_tag,
+                is_reinvite,
+                audio_dir,
+            } => {
+                if is_reinvite {
+                    info!(
+                        call_id = %call_id,
+                        stream = %self.config.stream_name,
+                        audio_dir = ?audio_dir,
+                        "Processed in-dialog SIP re-INVITE"
+                    );
+                    match audio_dir {
+                        SdpDirection::RecvOnly | SdpDirection::Inactive => {
+                            self.talk_arbiter.release_if_owner(&call_id).await;
+                        }
+                        SdpDirection::SendRecv | SdpDirection::SendOnly => {
+                            self.talk_arbiter.force_claim(&call_id).await;
+                        }
+                    }
+                } else {
+                    debug!(call_id = %call_id, "Re-answering retransmitted SIP INVITE for active dialog");
+                }
+
+                let sprop = if video_codec.is_some_and(|(k, _)| k == VideoCodecKind::H264) {
+                    self.lookup_h264_sprop().await
+                } else {
+                    None
+                };
+                let answer_sdp = build_sdp(
+                    &self.config.local_ip,
+                    local_audio_port,
+                    audio_pt,
+                    local_video_port,
+                    video_codec,
+                    sprop.as_deref(),
+                );
+                let local_port = self.socket.local_addr()?.port();
+                let contact_user = if !self.config.auth_user.is_empty() {
+                    &self.config.auth_user
+                } else {
+                    &self.config.extension
+                };
+                let contact = format!("sip:{}@{}:{}", contact_user, self.config.local_ip, local_port);
+                let mut ok_resp = self.create_reply_with_tag(&req, 200, "OK", &dialog_local_tag);
+                ok_resp.set_header("Contact", &format!("<{}>", contact));
+                ok_resp.set_header("Content-Type", "application/sdp");
+                ok_resp.set_header("Content-Length", &answer_sdp.len().to_string());
+                ok_resp.body = answer_sdp;
+                self.socket
+                    .send_to(ok_resp.serialize().as_bytes(), peer_addr)
+                    .await?;
+                return Ok(());
+            }
+            InviteAction::NewCall => {}
+        }
+
+        info!(
+            call_id = %call_id,
+            from = ?req.get_header("from"),
+            stream = %self.config.stream_name,
+            "Incoming SIP call received"
+        );
+
+        let dialog_local_tag = uuid::Uuid::new_v4().to_string()[..8].to_string();
+
+        // 1. Send 100 Trying
+        let trying = self.create_reply_with_tag(&req, 100, "Trying", &dialog_local_tag);
+        self.socket.send_to(trying.serialize().as_bytes(), peer_addr).await?;
+
+        // 2. Send 180 Ringing
+        let ringing = self.create_reply_with_tag(&req, 180, "Ringing", &dialog_local_tag);
+        self.socket.send_to(ringing.serialize().as_bytes(), peer_addr).await?;
+
+        info!(
+            call_id = %call_id,
+            peer = %peer_addr,
+            sdp_ip = %sdp_ip,
+            audio_port = ?media_info.audio_port,
+            audio_dir = ?media_info.audio_direction,
+            video_port = ?media_info.video_port,
+            "Parsed caller SDP media"
+        );
+        debug!(call_id = %call_id, raw_sdp = %req.body, "Full incoming SDP");
+
+        let remote_audio_addr = match remote_audio_opt {
+            Some(addr) => addr,
+            None => bail!("Caller SDP did not specify audio port"),
+        };
+
+        let negotiated_video = media_info.preferred_video_codec();
+        let (negotiated_video_codec, negotiated_video_pt) = match negotiated_video {
+            Some((kind, pt)) => (kind, pt),
+            None => (VideoCodecKind::H264, 96),
+        };
+
         // Construct dialog info for incoming call
-        let from_hdr = req.get_header("from").unwrap_or("");
-        let (remote_uri, remote_tag) = extract_uri_and_tag(from_hdr);
+        let (remote_uri, remote_tag) = extract_uri_and_tag(&from_hdr);
         let to_hdr = req.get_header("to").unwrap_or("");
         let (local_uri, _) = extract_uri_and_tag(to_hdr);
         let contact_hdr = req.get_header("contact");
@@ -736,14 +972,21 @@ impl SipCameraAccount {
             request_uri,
             local_uri,
             remote_uri,
-            local_tag: self.local_tag.clone(),
+            local_tag: dialog_local_tag.clone(),
             remote_tag,
         };
 
-        // 4. Start media bridge session using high-resolution primary camera stream
+        let initial_explicit_muted = matches!(
+            media_info.audio_direction,
+            SdpDirection::RecvOnly | SdpDirection::Inactive
+        );
+
+        // 4. Start media bridge session using shared stream video
         let mut session = SipCallSession::start(
             call_id.clone(),
+            from_hdr,
             Arc::clone(&self.stream),
+            Arc::clone(&self.talk_arbiter),
             self.rtsp_port,
             Arc::clone(&self.ffmpeg),
             &self.config.local_ip,
@@ -755,76 +998,83 @@ impl SipCameraAccount {
             alt_video_addr,
             negotiated_video_codec,
             negotiated_video_pt,
+            initial_explicit_muted,
         )
         .await?;
+        session.last_invite_cseq = req_cseq;
         session.set_dialog(dialog);
 
-        let local_audio_port = session.local_audio_port;
-        let local_video_port = session.local_video_port;
+        // Insert into active_calls (guard against concurrent duplicate INVITEs racing)
+        let (dup_session, local_audio_port, local_video_port, answer_audio_pt, answer_video_codec, reply_tag) = {
+            let mut active = self.active_calls.lock().await;
+            if let Some(existing) = active.get(&call_id) {
+                (
+                    Some(session),
+                    existing.local_audio_port,
+                    existing.local_video_port,
+                    existing.audio_pt,
+                    existing.video_codec,
+                    existing
+                        .dialog
+                        .as_ref()
+                        .map(|d| d.local_tag.clone())
+                        .unwrap_or_else(|| dialog_local_tag.clone()),
+                )
+            } else {
+                let ap = session.local_audio_port;
+                let vp = session.local_video_port;
+                let apt = session.audio_pt;
+                let vc = session.video_codec;
+                active.insert(call_id.clone(), session);
+                (None, ap, vp, apt, vc, dialog_local_tag.clone())
+            }
+        };
 
-        // Store active call
-        {
-            let mut active = self.active_call.lock().await;
-            *active = Some(session);
-        }
-
-        // Spawn maximum call duration watchdog
-        let call_account = Arc::clone(self);
-        let call_id_timeout = call_id.clone();
-        let max_secs = self
-            .config
-            .max_call_duration_secs
-            .unwrap_or(DEFAULT_MAX_CALL_DURATION_SECS);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(max_secs)).await;
-            let mut active = call_account.active_call.lock().await;
-            if let Some(session) = active.as_ref()
-                && session.call_id == call_id_timeout {
+        if let Some(mut dup) = dup_session {
+            dup.stop().await;
+        } else {
+            // Spawn per-call maximum duration watchdog
+            let call_account = Arc::clone(self);
+            let call_id_timeout = call_id.clone();
+            let max_secs = self
+                .config
+                .max_call_duration_secs
+                .unwrap_or(DEFAULT_MAX_CALL_DURATION_SECS);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(max_secs)).await;
+                let removed = {
+                    let mut active = call_account.active_calls.lock().await;
+                    active.remove(&call_id_timeout)
+                };
+                if let Some(mut session) = removed {
                     warn!(
                         call_id = %call_id_timeout,
                         stream = %call_account.config.stream_name,
                         max_secs = max_secs,
                         "Inbound SIP call reached maximum duration limit; terminating with BYE"
                     );
-                    if let Some(mut session) = active.take() {
-                        if let Some(ref dialog) = session.dialog {
-                            let _ = call_account.send_bye(dialog).await;
-                        }
-                        session.stop().await;
+                    if let Some(ref dialog) = session.dialog {
+                        let _ = call_account.send_bye(dialog).await;
                     }
+                    session.stop().await;
                 }
-        });
+            });
+        }
 
         // Extract sprop-parameter-sets from video track if native H.264 is available
-        let mut sprop = None;
-        if negotiated_video_codec == VideoCodecKind::H264 {
-            let tracks = self.stream.get_tracks().await;
-            if let Some(vt) = tracks.iter().find(|t| t.kind == MediaKind::Video && t.codec.name.eq_ignore_ascii_case("H264")) {
-                if let Some(ref fmtp) = vt.codec.fmtp
-                    && let Some(pos) = fmtp.find("sprop-parameter-sets=")
-                {
-                    let after = &fmtp[pos + "sprop-parameter-sets=".len()..];
-                    let val = after.split(';').next().unwrap_or("").trim();
-                    if !val.is_empty() {
-                        sprop = Some(val.to_string());
-                    }
-                }
-                if sprop.is_none()
-                    && let Some(sprop_full) = vt.get_sprop()
-                        && let Some(val) = sprop_full.strip_prefix("sprop-parameter-sets=")
-                    {
-                        sprop = Some(val.to_string());
-                    }
-            }
-        }
+        let sprop = if answer_video_codec.is_some_and(|(k, _)| k == VideoCodecKind::H264) {
+            self.lookup_h264_sprop().await
+        } else {
+            None
+        };
 
         // 5. Send 200 OK with Answer SDP
         let answer_sdp = build_sdp(
             &self.config.local_ip,
             local_audio_port,
-            negotiated_audio_pt,
+            answer_audio_pt,
             local_video_port,
-            negotiated_video,
+            answer_video_codec,
             sprop.as_deref(),
         );
         let local_port = self.socket.local_addr()?.port();
@@ -835,7 +1085,7 @@ impl SipCameraAccount {
         };
         let contact = format!("sip:{}@{}:{}", contact_user, self.config.local_ip, local_port);
 
-        let mut ok_resp = self.create_reply(&req, 200, "OK");
+        let mut ok_resp = self.create_reply_with_tag(&req, 200, "OK", &reply_tag);
         ok_resp.set_header("Contact", &format!("<{}>", contact));
         ok_resp.set_header("Content-Type", "application/sdp");
         ok_resp.set_header("Content-Length", &answer_sdp.len().to_string());
@@ -852,12 +1102,13 @@ impl SipCameraAccount {
         let call_id = req.get_header("call-id").unwrap_or("unknown");
         info!(call_id = %call_id, "SIP call terminated by peer (BYE)");
 
-        let mut active = self.active_call.lock().await;
-        if let Some(current) = active.as_ref()
-            && (current.call_id == call_id || call_id == "unknown") {
-                let mut session = active.take().unwrap();
-                session.stop().await;
-            }
+        let removed = {
+            let mut active = self.active_calls.lock().await;
+            active.remove(call_id)
+        };
+        if let Some(mut session) = removed {
+            session.stop().await;
+        }
 
         let ok_resp = self.create_reply(&req, 200, "OK");
         self.socket.send_to(ok_resp.serialize().as_bytes(), peer_addr).await?;
@@ -870,12 +1121,13 @@ impl SipCameraAccount {
         self.socket.send_to(ok_resp.serialize().as_bytes(), peer_addr).await?;
 
         let call_id = req.get_header("call-id").unwrap_or("unknown");
-        let mut active = self.active_call.lock().await;
-        if let Some(current) = active.as_ref()
-            && (current.call_id == call_id || call_id == "unknown") {
-                let mut session = active.take().unwrap();
-                session.stop().await;
-            }
+        let removed = {
+            let mut active = self.active_calls.lock().await;
+            active.remove(call_id)
+        };
+        if let Some(mut session) = removed {
+            session.stop().await;
+        }
         Ok(())
     }
 
@@ -910,8 +1162,8 @@ impl SipCameraAccount {
 
         // Check if a call is already active on this account
         {
-            let active = self.active_call.lock().await;
-            if active.is_some() {
+            let active = self.active_calls.lock().await;
+            if !active.is_empty() {
                 info!(
                     stream = %self.config.stream_name,
                     "Call session already active for stream; ignoring trigger"
@@ -1165,7 +1417,9 @@ impl SipCameraAccount {
             // 3. Connect audio/video media session
             let mut session = SipCallSession::start_with_sockets(
                 winning_leg.call_id.clone(),
+                winning_leg.to_uri.clone(),
                 Arc::clone(&self.stream),
+                Arc::clone(&self.talk_arbiter),
                 self.rtsp_port,
                 Arc::clone(&self.ffmpeg),
                 &self.config.local_ip,
@@ -1179,6 +1433,7 @@ impl SipCameraAccount {
                 alt_video_addr,
                 negotiated_video_codec,
                 negotiated_video_pt,
+                false,
             ).await?;
 
             let to_hdr = resp.get_header("to").unwrap_or(&winning_leg.to_uri);
@@ -1200,7 +1455,8 @@ impl SipCameraAccount {
             };
             session.set_dialog(dialog);
 
-            *self.active_call.lock().await = Some(session);
+            self.active_calls.lock().await.insert(winning_leg.call_id.clone(), session);
+            self.talk_arbiter.force_claim(&winning_leg.call_id).await;
             info!(target = %winning_leg.target_addr, stream = %self.config.stream_name, "Bidirectional intercom call connected!");
 
             // Spawn maximum call duration watchdog
@@ -1212,22 +1468,22 @@ impl SipCameraAccount {
                 .unwrap_or(DEFAULT_MAX_CALL_DURATION_SECS);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(max_secs)).await;
-                let mut active = call_account.active_call.lock().await;
-                if let Some(session) = active.as_ref()
-                    && session.call_id == call_id_timeout {
-                        warn!(
-                            call_id = %call_id_timeout,
-                            stream = %call_account.config.stream_name,
-                            max_secs = max_secs,
-                            "Outbound SIP call reached maximum duration limit; terminating with BYE"
-                        );
-                        if let Some(mut session) = active.take() {
-                            if let Some(ref dialog) = session.dialog {
-                                let _ = call_account.send_bye(dialog).await;
-                            }
-                            session.stop().await;
-                        }
+                let removed = {
+                    let mut active = call_account.active_calls.lock().await;
+                    active.remove(&call_id_timeout)
+                };
+                if let Some(mut session) = removed {
+                    warn!(
+                        call_id = %call_id_timeout,
+                        stream = %call_account.config.stream_name,
+                        max_secs = max_secs,
+                        "Outbound SIP call reached maximum duration limit; terminating with BYE"
+                    );
+                    if let Some(ref dialog) = session.dialog {
+                        let _ = call_account.send_bye(dialog).await;
                     }
+                    session.stop().await;
+                }
             });
 
             // 4. Cancel all other ringing legs
@@ -1275,6 +1531,10 @@ impl SipCameraAccount {
     }
 
     fn create_reply(&self, req: &SipMessage, code: u16, reason: &str) -> SipMessage {
+        self.create_reply_with_tag(req, code, reason, &self.local_tag)
+    }
+
+    fn create_reply_with_tag(&self, req: &SipMessage, code: u16, reason: &str, local_tag: &str) -> SipMessage {
         let mut resp = SipMessage::new_response(code, reason);
         if let Some(via) = req.get_header("via") {
             resp.set_header("Via", via);
@@ -1286,7 +1546,7 @@ impl SipCameraAccount {
             if to.contains("tag=") {
                 resp.set_header("To", to);
             } else {
-                resp.set_header("To", &format!("{};tag={}", to, self.local_tag));
+                resp.set_header("To", &format!("{};tag={}", to, local_tag));
             }
         }
         if let Some(call_id) = req.get_header("call-id") {
@@ -1350,5 +1610,137 @@ mod tests {
         assert!(serialized.contains("CSeq: 2 BYE\r\n"));
         assert!(serialized.contains("To: <sip:105@198.51.100.4>;tag=remotetag\r\n"));
         assert!(serialized.contains("From: \"Front Doorbell\" <sip:101@198.51.100.4>;tag=localtag\r\n"));
+    }
+
+    fn make_test_invite(call_id: &str, cseq: u32, from: &str, audio_port: u16, video_port: u16, audio_dir: &str) -> SipMessage {
+        let mut msg = SipMessage::new_request(SipMethod::Invite, "sip:101@127.0.0.1");
+        msg.set_header("Via", &format!("SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-{}-{}", call_id, cseq));
+        msg.set_header("From", from);
+        msg.set_header("To", "<sip:101@127.0.0.1>");
+        msg.set_header("Call-ID", call_id);
+        msg.set_header("CSeq", &format!("{} INVITE", cseq));
+        msg.set_header("Content-Type", "application/sdp");
+        msg.body = format!(
+            "v=0\r\n\
+             o=- 1 1 IN IP4 127.0.0.1\r\n\
+             s=ESPHome\r\n\
+             c=IN IP4 127.0.0.1\r\n\
+             t=0 0\r\n\
+             m=audio {audio_port} RTP/AVP 8\r\n\
+             a=rtpmap:8 PCMA/8000\r\n\
+             a={audio_dir}\r\n\
+             m=video {video_port} RTP/AVP 26\r\n\
+             a=rtpmap:26 JPEG/90000\r\n\
+             a=sendrecv\r\n"
+        );
+        msg
+    }
+
+    #[tokio::test]
+    async fn test_multi_call_concurrent_invites_reinvite_takeover_and_bye() {
+        let stream = Arc::new(Stream::new(
+            "doorbell".to_string(),
+            vec!["rtsp://127.0.0.1:8554/doorbell".to_string()],
+        ));
+        let ffmpeg = Arc::new(FfmpegManager::new("ffmpeg".into(), "".into(), None, HashMap::new()));
+        let used_ext = Arc::new(Mutex::new(HashSet::new()));
+        let cfg = SipAccountConfig {
+            stream_name: "doorbell".to_string(),
+            server: "127.0.0.1:5060".to_string(),
+            domain: "127.0.0.1".to_string(),
+            extension: "101".to_string(),
+            auth_user: "camera_doorbell".to_string(),
+            password: "pw".to_string(),
+            display_name: "Front Doorbell".to_string(),
+            ring_group: None,
+            auto_answer: true,
+            local_ip: "127.0.0.1".to_string(),
+            ha_client: None,
+            max_call_duration_secs: None,
+        };
+        let account = Arc::new(SipCameraAccount::new(cfg, stream, 8554, ffmpeg, used_ext).await.unwrap());
+
+        let peer1_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer2_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer1_addr = peer1_sock.local_addr().unwrap();
+        let peer2_addr = peer2_sock.local_addr().unwrap();
+
+        // Both panels dial extension 101 concurrently with a=recvonly (muted preview)
+        let inv1 = make_test_invite(
+            "call-panel-1",
+            1,
+            "\"Kitchen Panel\" <sip:kitchen-panel@127.0.0.1>;tag=p1",
+            41000,
+            41002,
+            "recvonly",
+        );
+        let inv2 = make_test_invite(
+            "call-panel-2",
+            1,
+            "\"Living Room Panel\" <sip:living-panel@127.0.0.1>;tag=p2",
+            42000,
+            42002,
+            "recvonly",
+        );
+
+        account.handle_invite(inv1, peer1_addr).await.unwrap();
+        account.handle_invite(inv2, peer2_addr).await.unwrap();
+
+        // Drain UDP replies on both peer sockets and verify 200 OK (no 486 Busy Here)
+        let mut buf = [0u8; 4096];
+        let mut saw_ok_1 = false;
+        while let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_millis(50), peer1_sock.recv_from(&mut buf)).await {
+            if String::from_utf8_lossy(&buf[..n]).starts_with("SIP/2.0 200 OK") {
+                saw_ok_1 = true;
+            }
+        }
+        let mut saw_ok_2 = false;
+        while let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_millis(50), peer2_sock.recv_from(&mut buf)).await {
+            if String::from_utf8_lossy(&buf[..n]).starts_with("SIP/2.0 200 OK") {
+                saw_ok_2 = true;
+            }
+        }
+        assert!(saw_ok_1, "Panel 1 should receive 200 OK");
+        assert!(saw_ok_2, "Panel 2 should also receive 200 OK (no 486 Busy Here)");
+
+        let status = account.status().await;
+        assert_eq!(status.active_calls, 2);
+        assert_eq!(status.talk_owner, None);
+
+        // Panel 2 unmutes via in-dialog re-INVITE a=sendrecv -> claims talk while Panel 1 stays connected
+        let reinv2 = make_test_invite(
+            "call-panel-2",
+            2,
+            "\"Living Room Panel\" <sip:living-panel@127.0.0.1>;tag=p2",
+            42000,
+            42002,
+            "sendrecv",
+        );
+        account.handle_invite(reinv2, peer2_addr).await.unwrap();
+        let status = account.status().await;
+        assert_eq!(status.active_calls, 2);
+        assert_eq!(status.talk_owner.as_deref(), Some("call-panel-2"));
+
+        // Explicit takeover to Panel 1 by From substring -> transfers ownership, still keeps both calls alive
+        let winner = account.takeover("Kitchen Panel").await.unwrap();
+        assert_eq!(winner, "call-panel-1");
+        let status = account.status().await;
+        assert_eq!(status.active_calls, 2);
+        assert_eq!(status.talk_owner.as_deref(), Some("call-panel-1"));
+
+        // Panel 1 hangs up -> talk_owner releases while Panel 2 remains active
+        let mut bye1 = SipMessage::new_request(SipMethod::Bye, "sip:camera_doorbell@127.0.0.1");
+        bye1.set_header("Call-ID", "call-panel-1");
+        bye1.set_header("CSeq", "2 BYE");
+        account.handle_bye(bye1, peer1_addr).await.unwrap();
+        let status = account.status().await;
+        assert_eq!(status.active_calls, 1);
+        assert_eq!(status.talk_owner, None);
+
+        // Hang up remaining calls cleanly
+        account.hangup(None).await.unwrap();
+        let status = account.status().await;
+        assert_eq!(status.active_calls, 0);
+        assert_eq!(status.talk_owner, None);
     }
 }

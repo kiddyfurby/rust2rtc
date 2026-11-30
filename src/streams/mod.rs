@@ -27,6 +27,11 @@ pub struct MseBroadcaster {
     pub tx: broadcast::Sender<MseFrame>,
 }
 
+pub struct SipJpegBroadcaster {
+    pub tx: broadcast::Sender<Bytes>,
+    pub last_frame: std::sync::RwLock<Option<Bytes>>,
+}
+
 pub struct ActiveProducer {
     pub source: String,
     pub child: Option<Child>,
@@ -51,6 +56,7 @@ pub struct Stream {
     pub opus_track: Arc<Mutex<Option<Arc<Track>>>>,
     pub mjpeg_broadcaster: Arc<std::sync::Mutex<Option<broadcast::Sender<Bytes>>>>,
     pub mse_broadcaster: Arc<std::sync::Mutex<Option<Arc<MseBroadcaster>>>>,
+    pub sip_jpeg_broadcaster: Arc<std::sync::Mutex<Option<Arc<SipJpegBroadcaster>>>>,
 }
 
 /// Pick the primary media producer source from a stream's configured sources.
@@ -106,6 +112,7 @@ impl Stream {
             opus_track: Arc::new(Mutex::new(None)),
             mjpeg_broadcaster: Arc::new(std::sync::Mutex::new(None)),
             mse_broadcaster: Arc::new(std::sync::Mutex::new(None)),
+            sip_jpeg_broadcaster: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -162,6 +169,7 @@ impl Stream {
         *opus = None;
         *self.mjpeg_broadcaster.lock().unwrap() = None;
         *self.mse_broadcaster.lock().unwrap() = None;
+        *self.sip_jpeg_broadcaster.lock().unwrap() = None;
         let _ = self.track_count_tx.send_replace(len);
     }
 
@@ -176,6 +184,7 @@ impl Stream {
         *opus = None;
         *self.mjpeg_broadcaster.lock().unwrap() = None;
         *self.mse_broadcaster.lock().unwrap() = None;
+        *self.sip_jpeg_broadcaster.lock().unwrap() = None;
         let _ = self.track_count_tx.send_replace(0);
     }
 
@@ -194,6 +203,9 @@ impl Stream {
         }
         if let Some(ref mse) = *self.mse_broadcaster.lock().unwrap() {
             count += mse.tx.receiver_count();
+        }
+        if let Some(ref sip_jpeg) = *self.sip_jpeg_broadcaster.lock().unwrap() {
+            count += sip_jpeg.tx.receiver_count();
         }
         count
     }
@@ -448,6 +460,180 @@ impl Stream {
         });
 
         Some(tx)
+    }
+
+    /// Get or dynamically spawn a shared in-process FFmpeg baseline-JPEG broadcaster for RFC 2435 SIP video calls.
+    pub fn get_or_create_sip_jpeg_broadcaster(
+        self: &Arc<Self>,
+        rtsp_port: u16,
+        ffmpeg: &FfmpegManager,
+    ) -> Option<(Arc<SipJpegBroadcaster>, broadcast::Receiver<Bytes>)> {
+        let mut guard = self.sip_jpeg_broadcaster.lock().unwrap();
+        if let Some(ref existing) = *guard
+            && existing.tx.receiver_count() > 0
+        {
+            let rx = existing.tx.subscribe();
+            return Some((Arc::clone(existing), rx));
+        }
+
+        let source = format!("rtsp://127.0.0.1:{}/{}", rtsp_port, self.name);
+        let args = vec![
+            "-hide_banner".to_string(),
+            "-v".to_string(),
+            "warning".to_string(),
+            "-fflags".to_string(),
+            "nobuffer".to_string(),
+            "-flags".to_string(),
+            "low_delay".to_string(),
+            "-rtsp_transport".to_string(),
+            "tcp".to_string(),
+            "-i".to_string(),
+            source,
+            "-an".to_string(),
+            "-c:v".to_string(),
+            "mjpeg".to_string(),
+            "-q:v".to_string(),
+            "5".to_string(),
+            "-r".to_string(),
+            "15".to_string(),
+            "-vf".to_string(),
+            "scale='min(640,iw)':-2".to_string(),
+            "-pix_fmt".to_string(),
+            "yuvj420p".to_string(),
+            "-huffman".to_string(),
+            "default".to_string(),
+            "-f".to_string(),
+            "mjpeg".to_string(),
+            "pipe:1".to_string(),
+        ];
+
+        let mut child = match ffmpeg.spawn_stdout_process(&args) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(stream = %self.name, "Failed to spawn shared FFmpeg SIP JPEG transcoder: {}", e);
+                return None;
+            }
+        };
+
+        let mut stdout = child.stdout.take()?;
+        let (tx, rx) = broadcast::channel::<Bytes>(8);
+        let broadcaster = Arc::new(SipJpegBroadcaster {
+            tx,
+            last_frame: std::sync::RwLock::new(None),
+        });
+        *guard = Some(Arc::clone(&broadcaster));
+        drop(guard);
+
+        let stream_name = self.name.clone();
+        let slot = Arc::clone(&self.sip_jpeg_broadcaster);
+        let broadcaster_worker = Arc::clone(&broadcaster);
+
+        tokio::spawn(async move {
+            info!(stream = %stream_name, "Starting shared SIP RFC 2435 JPEG broadcaster");
+            let mut stream_buf = bytes::BytesMut::with_capacity(131072);
+            let mut scan_pos = 0usize;
+            let soi_finder = memchr::memmem::Finder::new(&[0xFF, 0xD8]);
+            let eoi_finder = memchr::memmem::Finder::new(&[0xFF, 0xD9]);
+            let mut idle_since: Option<tokio::time::Instant> = None;
+            let mut idle_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + tokio::time::Duration::from_secs(1),
+                tokio::time::Duration::from_secs(1),
+            );
+            idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    read_res = stdout.read_buf(&mut stream_buf) => {
+                        match read_res {
+                            Ok(0) => {
+                                debug!(stream = %stream_name, "FFmpeg SIP JPEG stdout reached EOF");
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                debug!(stream = %stream_name, "Error reading from FFmpeg SIP JPEG stdout: {}", e);
+                                break;
+                            }
+                        }
+
+                        let mut latest_frame: Option<Bytes> = None;
+                        loop {
+                            if !stream_buf.starts_with(&[0xFF, 0xD8]) {
+                                if let Some(soi_pos) = soi_finder.find(&stream_buf) {
+                                    let _ = stream_buf.split_to(soi_pos);
+                                    scan_pos = 2;
+                                } else {
+                                    if stream_buf.ends_with(&[0xFF]) {
+                                        let drop_len = stream_buf.len() - 1;
+                                        let _ = stream_buf.split_to(drop_len);
+                                    } else {
+                                        stream_buf.clear();
+                                    }
+                                    scan_pos = 0;
+                                    break;
+                                }
+                            }
+
+                            if stream_buf.len() < 4 {
+                                break;
+                            }
+
+                            let search_start = scan_pos.saturating_sub(1).max(2);
+                            if let Some(rel) = eoi_finder.find(&stream_buf[search_start..]) {
+                                let eoi_end = search_start + rel + 2;
+                                let jpeg = stream_buf.split_to(eoi_end).freeze();
+                                scan_pos = 0;
+                                latest_frame = Some(jpeg);
+                            } else {
+                                scan_pos = stream_buf.len();
+                                break;
+                            }
+                        }
+
+                        if stream_buf.len() > 1_000_000 {
+                            stream_buf.clear();
+                            scan_pos = 0;
+                        }
+
+                        if let Some(jpeg) = latest_frame {
+                            *broadcaster_worker.last_frame.write().unwrap() = Some(jpeg.clone());
+                            let _ = broadcaster_worker.tx.send(jpeg);
+                        }
+
+                        if broadcaster_worker.tx.receiver_count() == 0 {
+                            let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                            if since.elapsed() >= tokio::time::Duration::from_secs(2) {
+                                info!(stream = %stream_name, "No active consumers on shared SIP JPEG stream for 2s, terminating worker");
+                                break;
+                            }
+                        } else {
+                            idle_since = None;
+                        }
+                    }
+                    _ = idle_tick.tick() => {
+                        if broadcaster_worker.tx.receiver_count() == 0 {
+                            let since = *idle_since.get_or_insert_with(tokio::time::Instant::now);
+                            if since.elapsed() >= tokio::time::Duration::from_secs(2) {
+                                info!(stream = %stream_name, "No active consumers on shared SIP JPEG stream for 2s, terminating worker");
+                                break;
+                            }
+                        } else {
+                            idle_since = None;
+                        }
+                    }
+                }
+            }
+
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let mut guard = slot.lock().unwrap();
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &broadcaster_worker)) {
+                *guard = None;
+            }
+            info!(stream = %stream_name, "Shared SIP JPEG broadcaster worker terminated and slot cleared");
+        });
+
+        Some((broadcaster, rx))
     }
 
     /// Get or dynamically spawn a shared in-process MSE fMP4 broadcaster for a video track.
@@ -794,6 +980,7 @@ impl Stream {
         self.has_producer.store(false, Ordering::Relaxed);
         *self.mjpeg_broadcaster.lock().unwrap() = None;
         *self.mse_broadcaster.lock().unwrap() = None;
+        *self.sip_jpeg_broadcaster.lock().unwrap() = None;
     }
 
     /// Generate SDP string for RTSP DESCRIBE
@@ -891,9 +1078,16 @@ impl Stream {
             let guard = self.mse_broadcaster.lock().unwrap();
             guard.as_ref().map(|b| b.tx.receiver_count()).unwrap_or(0)
         };
-        total_consumers += mjpeg_consumers + mse_consumers;
+        let sip_jpeg_consumers = {
+            let guard = self.sip_jpeg_broadcaster.lock().unwrap();
+            guard.as_ref().map(|b| b.tx.receiver_count()).unwrap_or(0)
+        };
+        total_consumers += mjpeg_consumers + mse_consumers + sip_jpeg_consumers;
 
-        let is_active = self.has_producer.load(Ordering::Relaxed) || mjpeg_consumers > 0 || mse_consumers > 0;
+        let is_active = self.has_producer.load(Ordering::Relaxed)
+            || mjpeg_consumers > 0
+            || mse_consumers > 0
+            || sip_jpeg_consumers > 0;
 
         StreamInfo {
             name: self.name.clone(),
@@ -932,9 +1126,17 @@ impl Stream {
             let guard = self.mse_broadcaster.lock().unwrap();
             guard.as_ref().map(|b| b.tx.receiver_count()).unwrap_or(0)
         };
-        total_consumers += mjpeg_consumers + mse_consumers;
+        let sip_jpeg_consumers = {
+            let guard = self.sip_jpeg_broadcaster.lock().unwrap();
+            guard.as_ref().map(|b| b.tx.receiver_count()).unwrap_or(0)
+        };
+        total_consumers += mjpeg_consumers + mse_consumers + sip_jpeg_consumers;
 
-        let is_active = self.has_producer.load(Ordering::Relaxed) || !tracks.is_empty() || mjpeg_consumers > 0 || mse_consumers > 0;
+        let is_active = self.has_producer.load(Ordering::Relaxed)
+            || !tracks.is_empty()
+            || mjpeg_consumers > 0
+            || mse_consumers > 0
+            || sip_jpeg_consumers > 0;
         let source_url = self.sources.first().cloned().unwrap_or_else(|| "unknown".to_string());
 
         let mut producers = Vec::new();

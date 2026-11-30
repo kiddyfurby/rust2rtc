@@ -148,6 +148,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/ws", get(api_ws_handler))
         .route("/api/sip/call", post(api_sip_call_handler))
         .route("/api/sip/hangup", post(api_sip_hangup_handler).get(api_sip_hangup_handler))
+        .route("/api/sip/takeover", post(api_sip_takeover_handler).get(api_sip_takeover_handler))
         .route("/api/sip/accounts", get(api_sip_accounts_handler))
         .route("/api/record", get(api_record_handler))
         .layer(CorsLayer::permissive())
@@ -1951,18 +1952,54 @@ async fn api_sip_accounts_handler(
 #[derive(Debug, Deserialize)]
 pub struct SipHangupQuery {
     pub stream: String,
+    pub call_id: Option<String>,
 }
 
 async fn api_sip_hangup_handler(
     State(state): State<AppState>,
     Query(query): Query<SipHangupQuery>,
 ) -> impl IntoResponse {
-    match state.sip.hangup(&query.stream).await {
+    match state.sip.hangup(&query.stream, query.call_id.as_deref()).await {
         Ok(_) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "status": "hung_up",
                 "stream": query.stream,
+                "call_id": query.call_id,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": e.to_string(),
+            })),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SipTakeoverQuery {
+    pub stream: String,
+    pub call_id: Option<String>,
+    pub peer: Option<String>,
+}
+
+async fn api_sip_takeover_handler(
+    State(state): State<AppState>,
+    Query(query): Query<SipTakeoverQuery>,
+) -> impl IntoResponse {
+    let selector = query
+        .call_id
+        .as_deref()
+        .or(query.peer.as_deref())
+        .unwrap_or("");
+    match state.sip.takeover(&query.stream, selector).await {
+        Ok(call_id) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "taken_over",
+                "stream": query.stream,
+                "call_id": call_id,
             })),
         ),
         Err(e) => (

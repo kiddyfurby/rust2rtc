@@ -92,13 +92,22 @@ impl SipManager {
         account.trigger_outbound_call(&destination).await
     }
 
-    /// Hang up an active call for a specific stream
-    pub async fn hangup(&self, stream_name: &str) -> Result<()> {
+    /// Hang up active call(s) for a specific stream
+    pub async fn hangup(&self, stream_name: &str, call_id: Option<&str>) -> Result<()> {
         let accounts = self.accounts.read().await;
         let account = accounts
             .get(stream_name)
             .ok_or_else(|| anyhow::anyhow!("No SIP account registered for stream '{}'", stream_name))?;
-        account.hangup().await
+        account.hangup(call_id).await
+    }
+
+    /// Explicitly transfer exclusive two-way audio talk ownership to a specific connected panel
+    pub async fn takeover(&self, stream_name: &str, selector: &str) -> Result<String> {
+        let accounts = self.accounts.read().await;
+        let account = accounts
+            .get(stream_name)
+            .ok_or_else(|| anyhow::anyhow!("No SIP account registered for stream '{}'", stream_name))?;
+        account.takeover(selector).await
     }
 
     /// Trigger doorbell call according to DoorbellConfig (parallel SIP targets or HA destination)

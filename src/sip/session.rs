@@ -9,17 +9,154 @@ use crate::core::{MediaKind, RtpPacket};
 use crate::ffmpeg::FfmpegManager;
 use crate::streams::Stream;
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
 use tokio::process::Child;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
+
+pub type TalkState = (Option<String>, Option<Arc<crate::backchannel::BackchannelSession>>);
+
+/// Coordinates exclusive two-way audio (backchannel + speaker) across multiple
+/// concurrent SIP call sessions on the same stream/account.
+pub struct TalkArbiter {
+    stream: Arc<Stream>,
+    state_tx: watch::Sender<TalkState>,
+    inner: Mutex<()>,
+}
+
+impl TalkArbiter {
+    pub fn new(stream: Arc<Stream>) -> Self {
+        let (state_tx, _) = watch::channel((None, None));
+        Self {
+            stream,
+            state_tx,
+            inner: Mutex::new(()),
+        }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<TalkState> {
+        self.state_tx.subscribe()
+    }
+
+    pub fn current_owner(&self) -> Option<String> {
+        self.state_tx.borrow().0.clone()
+    }
+
+    async fn ensure_backchannel(&self) -> Option<Arc<crate::backchannel::BackchannelSession>> {
+        if let Some(ref existing) = self.state_tx.borrow().1 {
+            return Some(Arc::clone(existing));
+        }
+        if !self.stream.has_backchannel() {
+            return None;
+        }
+        match self.stream.start_backchannel().await {
+            Ok(opt) => opt,
+            Err(e) => {
+                warn!(stream = %self.stream.name, "Could not start backchannel for stream: {}", e);
+                None
+            }
+        }
+    }
+
+    /// Claim exclusive talk ownership if nobody currently holds it.
+    pub async fn try_claim(&self, call_id: &str) -> bool {
+        let _guard = self.inner.lock().await;
+        if self.state_tx.borrow().0.is_some() {
+            return false;
+        }
+        let bc = self.ensure_backchannel().await;
+        self.state_tx.send_replace((Some(call_id.to_string()), bc));
+        info!(stream = %self.stream.name, call_id = %call_id, "SIP panel claimed exclusive two-way audio");
+        true
+    }
+
+    /// Unconditionally transfer exclusive talk ownership to `call_id`.
+    pub async fn force_claim(&self, call_id: &str) {
+        let _guard = self.inner.lock().await;
+        let bc = self.ensure_backchannel().await;
+        let prev = self.state_tx.send_replace((Some(call_id.to_string()), bc)).0;
+        if prev.as_deref() != Some(call_id) {
+            info!(
+                stream = %self.stream.name,
+                call_id = %call_id,
+                previous_owner = ?prev,
+                "SIP panel took over exclusive two-way audio"
+            );
+        }
+    }
+
+    /// Release ownership and stop camera backchannel if `call_id` is the current owner.
+    pub async fn release_if_owner(&self, call_id: &str) {
+        let _guard = self.inner.lock().await;
+        if self.state_tx.borrow().0.as_deref() != Some(call_id) {
+            return;
+        }
+        self.state_tx.send_replace((None, None));
+        self.stream.stop_backchannel().await;
+        info!(stream = %self.stream.name, call_id = %call_id, "SIP panel released exclusive two-way audio");
+    }
+
+    /// Release ownership unconditionally (e.g. when hanging up all calls on an account).
+    pub async fn release_all(&self) {
+        let _guard = self.inner.lock().await;
+        if self.state_tx.borrow().0.is_none() && self.state_tx.borrow().1.is_none() {
+            return;
+        }
+        self.state_tx.send_replace((None, None));
+        self.stream.stop_backchannel().await;
+        info!(stream = %self.stream.name, "Released all SIP two-way audio ownership");
+    }
+}
+
+/// Classify an inbound RTP audio frame as `(is_non_silent, is_digital_silence)`.
+///
+/// `is_non_silent` triggers on live microphone signal / room tone (peak linear
+/// amplitude > 96); `is_digital_silence` triggers on software-muted zero frames
+/// (peak <= 16, covering PCMA `0xD5`/`0x55` at +-8, PCMU `0xFF`/`0x7F` at 0, and
+/// L16 zeros).
+pub fn classify_audio_frame(codec: AudioCodecKind, pt: u8, payload: &[u8]) -> (bool, bool) {
+    if payload.is_empty() {
+        return (false, true);
+    }
+    let mut peak: u16 = 0;
+    match codec {
+        AudioCodecKind::L16_16k => {
+            for chunk in payload.chunks_exact(2) {
+                let s = i16::from_be_bytes([chunk[0], chunk[1]]).unsigned_abs();
+                if s > peak {
+                    peak = s;
+                    if peak > 96 {
+                        return (true, false);
+                    }
+                }
+            }
+        }
+        AudioCodecKind::Pcma | AudioCodecKind::Pcmu => {
+            let is_pcma = codec == AudioCodecKind::Pcma || pt == 8;
+            for &b in payload {
+                let s = if is_pcma {
+                    crate::backchannel::pcm::alaw_to_s16(b).unsigned_abs()
+                } else {
+                    crate::backchannel::pcm::ulaw_to_s16(b).unsigned_abs()
+                };
+                if s > peak {
+                    peak = s;
+                    if peak > 96 {
+                        return (true, false);
+                    }
+                }
+            }
+        }
+    }
+    (peak > 96, peak <= 16)
+}
 
 /// Active SIP Dialog information needed to terminate or control the call
 #[derive(Debug, Clone)]
@@ -36,9 +173,18 @@ pub struct SipDialog {
 /// Active SIP Media Bridge Session for a Call
 pub struct SipCallSession {
     pub call_id: String,
+    pub from: String,
     pub local_audio_port: u16,
     pub local_video_port: Option<u16>,
+    pub audio_codec: AudioCodecKind,
+    pub audio_pt: u8,
+    pub video_codec: Option<(VideoCodecKind, u8)>,
+    pub last_invite_cseq: Option<u32>,
     pub dialog: Option<SipDialog>,
+    audio_targets_tx: watch::Sender<(SocketAddr, Option<SocketAddr>)>,
+    video_targets_tx: Option<watch::Sender<(SocketAddr, Option<SocketAddr>)>>,
+    explicit_muted: Arc<AtomicBool>,
+    arbiter: Arc<TalkArbiter>,
     tasks: Vec<JoinHandle<()>>,
     transcode_child: Arc<Mutex<Option<Child>>>,
     stream: Arc<Stream>,
@@ -49,7 +195,9 @@ impl SipCallSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         call_id: String,
+        from: String,
         stream: Arc<Stream>,
+        arbiter: Arc<TalkArbiter>,
         rtsp_port: u16,
         ffmpeg: Arc<FfmpegManager>,
         local_bind_ip: &str,
@@ -61,6 +209,7 @@ impl SipCallSession {
         alt_video_addr: Option<SocketAddr>,
         negotiated_video_codec: VideoCodecKind,
         negotiated_video_pt: u8,
+        initial_explicit_muted: bool,
     ) -> Result<Self> {
         let audio_socket = UdpSocket::bind("0.0.0.0:0")
             .await
@@ -78,7 +227,9 @@ impl SipCallSession {
 
         Self::start_with_sockets(
             call_id,
+            from,
             stream,
+            arbiter,
             rtsp_port,
             ffmpeg,
             local_bind_ip,
@@ -92,6 +243,7 @@ impl SipCallSession {
             alt_video_addr,
             negotiated_video_codec,
             negotiated_video_pt,
+            initial_explicit_muted,
         )
         .await
     }
@@ -100,7 +252,9 @@ impl SipCallSession {
     #[allow(clippy::too_many_arguments)]
     pub async fn start_with_sockets(
         call_id: String,
+        from: String,
         stream: Arc<Stream>,
+        arbiter: Arc<TalkArbiter>,
         rtsp_port: u16,
         ffmpeg: Arc<FfmpegManager>,
         _local_bind_ip: &str,
@@ -114,6 +268,7 @@ impl SipCallSession {
         alt_video_addr: Option<SocketAddr>,
         negotiated_video_codec: VideoCodecKind,
         negotiated_video_pt: u8,
+        initial_explicit_muted: bool,
     ) -> Result<Self> {
         let local_audio_port = audio_socket.local_addr()?.port();
         let stream_video = Arc::clone(&stream);
@@ -129,14 +284,16 @@ impl SipCallSession {
             remote_video = ?remote_video_addr,
             alt_video = ?alt_video_addr,
             video_pt = negotiated_video_pt,
+            explicit_muted = initial_explicit_muted,
             "Starting SIP call media bridge"
         );
 
         let mut tasks = Vec::new();
-        let (audio_targets_tx, audio_targets_rx) = tokio::sync::watch::channel((remote_audio_addr, alt_audio_addr));
-        let (bc_tx, bc_rx) = tokio::sync::watch::channel::<Option<Arc<crate::backchannel::BackchannelSession>>>(None);
+        let (audio_targets_tx, audio_targets_rx) = watch::channel((remote_audio_addr, alt_audio_addr));
+        let audio_targets_tx_clone = audio_targets_tx.clone();
+        let explicit_muted = Arc::new(AtomicBool::new(initial_explicit_muted));
 
-        // Ensure stream producer and camera backchannel start in the background without blocking 200 OK
+        // Ensure stream producer starts in the background without blocking 200 OK
         let stream_init = Arc::clone(&stream);
         let ffmpeg_init = Arc::clone(&ffmpeg);
         tasks.push(tokio::spawn(async move {
@@ -145,47 +302,83 @@ impl SipCallSession {
             }
         }));
 
-        if stream.has_backchannel() {
-            let stream_bc_init = Arc::clone(&stream);
-            tasks.push(tokio::spawn(async move {
-                match stream_bc_init.start_backchannel().await {
-                    Ok(Some(session)) => {
-                        let _ = bc_tx.send(Some(session));
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        warn!(stream = %stream_bc_init.name, "Could not start backchannel for stream: {}", e);
-                    }
-                }
-            }));
-        }
-
-        // 1. Task: Receive audio from ESPHome/SIP peer -> Feed to camera backchannel & update Symmetric RTP target
+        // 1. Task: Receive audio from ESPHome/SIP peer -> Arbitrate talk ownership & feed camera backchannel
         let rx_audio_sock = Arc::clone(&audio_socket);
         let call_id_clone = call_id.clone();
+        let arbiter_rx_task = Arc::clone(&arbiter);
+        let arbiter_watch_rx = arbiter.subscribe();
+        let explicit_muted_rx = Arc::clone(&explicit_muted);
         tasks.push(tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let mut locked_symmetric = false;
+            let mut active_streak: u8 = 0;
+            let mut digital_silence_streak: u16 = 0;
             loop {
                 match rx_audio_sock.recv_from(&mut buf).await {
                     Ok((len, src_addr)) => {
                         let packet_bytes = Bytes::copy_from_slice(&buf[..len]);
                         if let Some(rtp) = RtpPacket::parse(packet_bytes) {
                             if !locked_symmetric {
-                                let cur = *audio_targets_tx.borrow();
+                                let cur = *audio_targets_tx_clone.borrow();
                                 if cur.0 != src_addr || cur.1.is_some() {
                                     info!(
                                         call_id = %call_id_clone,
                                         peer_rtp = %src_addr,
                                         "Symmetric RTP locked onto peer audio address"
                                     );
-                                    let _ = audio_targets_tx.send((src_addr, None));
+                                    let _ = audio_targets_tx_clone.send((src_addr, None));
                                 }
                                 locked_symmetric = true;
                             }
-                            let bc_opt = bc_rx.borrow().clone();
+
+                            if rtp.payload_type != negotiated_audio_pt {
+                                continue;
+                            }
+
+                            let payload = rtp.payload();
+                            if !explicit_muted_rx.load(Ordering::Relaxed) {
+                                let (is_non_silent, is_digital_silence) =
+                                    classify_audio_frame(audio_codec_kind, rtp.payload_type, payload);
+                                let (owner_is_none, owner_is_us) = {
+                                    let st = arbiter_watch_rx.borrow();
+                                    (
+                                        st.0.is_none(),
+                                        st.0.as_deref() == Some(call_id_clone.as_str()),
+                                    )
+                                };
+
+                                if is_non_silent {
+                                    active_streak = active_streak.saturating_add(1);
+                                    digital_silence_streak = 0;
+                                    if active_streak >= 3 && owner_is_none {
+                                        arbiter_rx_task.try_claim(&call_id_clone).await;
+                                    }
+                                } else {
+                                    active_streak = 0;
+                                    if is_digital_silence && owner_is_us {
+                                        digital_silence_streak = digital_silence_streak.saturating_add(1);
+                                        if digital_silence_streak >= 50 {
+                                            arbiter_rx_task.release_if_owner(&call_id_clone).await;
+                                            digital_silence_streak = 0;
+                                        }
+                                    } else if !is_digital_silence {
+                                        digital_silence_streak = 0;
+                                    }
+                                }
+                            } else {
+                                active_streak = 0;
+                                digital_silence_streak = 0;
+                            }
+
+                            let bc_opt = {
+                                let st = arbiter_watch_rx.borrow();
+                                if st.0.as_deref() == Some(call_id_clone.as_str()) {
+                                    st.1.clone()
+                                } else {
+                                    None
+                                }
+                            };
                             if let Some(bc_session) = bc_opt {
-                                let payload = rtp.payload();
                                 if audio_codec_kind == AudioCodecKind::L16_16k {
                                     let g711_bytes = l16_16k_to_g711_8k(payload, false);
                                     let _ = bc_session.send_audio(Bytes::from(g711_bytes), true).await;
@@ -265,6 +458,8 @@ impl SipCallSession {
 
         // 2b. Task: Paced RTP transmitter to SIP peer (10ms for L16, 20ms for G.711)
         let tx_audio_sock = Arc::clone(&audio_socket);
+        let arbiter_tx_rx = arbiter.subscribe();
+        let call_id_audio_tx = call_id.clone();
         tasks.push(tokio::spawn(async move {
             let (frame_size, step, ptime_ms) = if audio_codec_kind == AudioCodecKind::L16_16k {
                 (320usize, 160u32, 10u64)
@@ -286,7 +481,15 @@ impl SipCallSession {
             loop {
                 ticker.tick().await;
 
-                let has_audio = {
+                let allow_audio = {
+                    let st = arbiter_tx_rx.borrow();
+                    match st.0.as_deref() {
+                        None => true,
+                        Some(owner) => owner == call_id_audio_tx.as_str(),
+                    }
+                };
+
+                let has_audio = if allow_audio {
                     let mut q = pcm_queue.lock().await;
                     if q.len() >= frame_size {
                         let (s1, s2) = q.as_slices();
@@ -301,6 +504,12 @@ impl SipCallSession {
                     } else {
                         false
                     }
+                } else {
+                    let mut q = pcm_queue.lock().await;
+                    if !q.is_empty() {
+                        q.clear();
+                    }
+                    false
                 };
                 if !has_audio {
                     frame_buf.fill(silence_byte);
@@ -322,10 +531,13 @@ impl SipCallSession {
 
         // 3. Task: Send doorbell camera video (H.264 or RFC 2435 JPEG) -> ESPHome / HA Softphone
         let mut local_video_port = None;
+        let mut video_codec_out = None;
+        let mut video_targets_tx_opt = None;
         let transcode_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         if let (Some(remote_video), Some(video_socket)) = (remote_video_addr, video_socket) {
             let v_port = video_socket.local_addr()?.port();
             local_video_port = Some(v_port);
+            video_codec_out = Some((negotiated_video_codec, negotiated_video_pt));
 
             info!(
                 call_id = %call_id,
@@ -340,7 +552,8 @@ impl SipCallSession {
 
             let stream_video = Arc::clone(&stream_video);
             let call_id_video = call_id.clone();
-            let (video_targets_tx, video_targets_rx) = tokio::sync::watch::channel((remote_video, alt_video_addr));
+            let (video_targets_tx, video_targets_rx) = watch::channel((remote_video, alt_video_addr));
+            video_targets_tx_opt = Some(video_targets_tx.clone());
 
             // Listen for peer RTCP / video packets on video_socket to lock symmetric RTP
             let rx_video_sock = Arc::clone(&video_socket);
@@ -618,11 +831,9 @@ impl SipCallSession {
                 }
                 VideoCodecKind::Jpeg => {
                     let ffmpeg_video = Arc::clone(&ffmpeg);
-                    let transcode_child_clone = Arc::clone(&transcode_child);
                     let tx_v_targets = video_targets_rx;
 
                     tasks.push(tokio::spawn(async move {
-                        // Wait for stream producer to be established
                         let video_track = stream_video
                             .wait_for_track(Duration::from_secs(8), |t| t.kind == MediaKind::Video)
                             .await;
@@ -636,173 +847,101 @@ impl SipCallSession {
                             return;
                         }
 
+                        let Some((broadcaster, mut jpeg_rx)) =
+                            stream_video.get_or_create_sip_jpeg_broadcaster(rtsp_port, &ffmpeg_video)
+                        else {
+                            warn!(
+                                call_id = %call_id_video,
+                                stream = %stream_video.name,
+                                "Failed to start/attach shared SIP JPEG broadcaster"
+                            );
+                            return;
+                        };
+
                         info!(
                             call_id = %call_id_video,
                             stream = %stream_video.name,
                             remote_video = %remote_video,
-                            "Spawning FFmpeg transcode to baseline MJPEG for RFC 2435 SIP video"
+                            "Attached to shared baseline MJPEG broadcaster for RFC 2435 SIP video"
                         );
 
-                        let rtsp_url = format!("rtsp://127.0.0.1:{}/{}", rtsp_port, stream_video.name);
-                        let transcode_args = vec![
-                            "-hide_banner".to_string(),
-                            "-v".to_string(),
-                            "warning".to_string(),
-                            "-fflags".to_string(),
-                            "nobuffer".to_string(),
-                            "-flags".to_string(),
-                            "low_delay".to_string(),
-                            "-rtsp_transport".to_string(),
-                            "tcp".to_string(),
-                            "-i".to_string(),
-                            rtsp_url,
-                            "-an".to_string(),
-                            "-c:v".to_string(),
-                            "mjpeg".to_string(),
-                            "-q:v".to_string(),
-                            "5".to_string(),
-                            "-r".to_string(),
-                            "15".to_string(),
-                            "-vf".to_string(),
-                            "scale='min(640,iw)':-2".to_string(),
-                            "-pix_fmt".to_string(),
-                            "yuvj420p".to_string(),
-                            "-huffman".to_string(),
-                            "default".to_string(),
-                            "-f".to_string(),
-                            "mjpeg".to_string(),
-                            "pipe:1".to_string(),
-                        ];
-
-                        let mut child = match ffmpeg_video.spawn_stdout_process(&transcode_args) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                warn!(call_id = %call_id_video, "Failed to spawn FFmpeg MJPEG transcoder: {}", e);
-                                return;
-                            }
-                        };
-
-                        let mut stdout = match child.stdout.take() {
-                            Some(s) => s,
-                            None => {
-                                warn!(call_id = %call_id_video, "Failed to capture FFmpeg stdout");
-                                return;
-                            }
-                        };
-
-                        {
-                            let mut guard = transcode_child_clone.lock().await;
-                            *guard = Some(child);
-                        }
-
-                        let mut stream_buf = BytesMut::with_capacity(131072);
                         let mut rtp_bufs: Vec<Vec<u8>> = Vec::with_capacity(32);
                         let mut pkt_count = 0u64;
                         let mut out_seq: u16 = (uuid::Uuid::new_v4().as_u128() & 0xFFFF) as u16;
                         let out_ssrc = 0x52544302u32;
                         let base_timestamp: u32 = (uuid::Uuid::new_v4().as_u128() & 0xFFFFFFFF) as u32;
                         let start_time = tokio::time::Instant::now();
-                        let mut next_frame_time = tokio::time::Instant::now();
-                        let soi_finder = memchr::memmem::Finder::new(&[0xFF, 0xD8]);
-                        let eoi_finder = memchr::memmem::Finder::new(&[0xFF, 0xD9]);
-                        let mut scan_pos = 0usize;
 
-                        loop {
-                            match stdout.read_buf(&mut stream_buf).await {
-                                Ok(0) => {
-                                    debug!(call_id = %call_id_video, "FFmpeg stdout reached EOF");
-                                    break;
-                                }
-                                Ok(_) => {}
-                                Err(e) => {
-                                    debug!(call_id = %call_id_video, "Error reading from FFmpeg stdout: {}", e);
-                                    break;
-                                }
-                            }
-
-                            // Extract complete frames. If backlog has accumulated, drop stale frames and keep only the latest live frame
-                            let mut latest_frame: Option<Bytes> = None;
-                            let mut dropped_count = 0;
-
-                            loop {
-                                if !stream_buf.starts_with(&[0xFF, 0xD8]) {
-                                    if let Some(soi_pos) = soi_finder.find(&stream_buf) {
-                                        let _ = stream_buf.split_to(soi_pos);
-                                        scan_pos = 2;
-                                    } else {
-                                        if stream_buf.ends_with(&[0xFF]) {
-                                            let drop_len = stream_buf.len() - 1;
-                                            let _ = stream_buf.split_to(drop_len);
-                                        } else {
-                                            stream_buf.clear();
-                                        }
-                                        scan_pos = 0;
+                        // Send most recent cached JPEG immediately so newly joined panels display video right away
+                        let cached_first = broadcaster.last_frame.read().unwrap().clone();
+                        if let Some(jpeg_frame) = cached_first {
+                            let timestamp = base_timestamp.wrapping_add((start_time.elapsed().as_micros() * 9 / 100) as u32);
+                            if let Some(frame_pkts) = crate::sip::rfc2435::packetize_jpeg_rtp_into(
+                                &jpeg_frame,
+                                &mut out_seq,
+                                timestamp,
+                                out_ssrc,
+                                1200,
+                                &mut rtp_bufs,
+                            ) {
+                                let (primary, alt) = *tx_v_targets.borrow();
+                                for pkt in &rtp_bufs[..frame_pkts] {
+                                    if video_socket.send_to(pkt, primary).await.is_err() {
                                         break;
                                     }
-                                }
-
-                                if stream_buf.len() < 4 {
-                                    break;
-                                }
-
-                                let search_start = scan_pos.saturating_sub(1).max(2);
-                                if let Some(rel) = eoi_finder.find(&stream_buf[search_start..]) {
-                                    let eoi_end = search_start + rel + 2;
-                                    let jpeg = stream_buf.split_to(eoi_end).freeze();
-                                    scan_pos = 0;
-                                    if latest_frame.is_some() {
-                                        dropped_count += 1;
-                                    }
-                                    latest_frame = Some(jpeg);
-                                } else {
-                                    scan_pos = stream_buf.len();
-                                    break;
-                                }
-                            }
-
-                            if dropped_count > 0 {
-                                debug!(call_id = %call_id_video, dropped = dropped_count, "Dropped stale buffered JPEG frames to keep zero latency");
-                            }
-
-                            if let Some(jpeg_frame) = latest_frame {
-                                // Pace transmission to real-time 15 fps (66ms)
-                                tokio::time::sleep_until(next_frame_time).await;
-                                next_frame_time = tokio::time::Instant::now() + Duration::from_millis(66);
-
-                                let timestamp = base_timestamp.wrapping_add((start_time.elapsed().as_micros() * 9 / 100) as u32);
-                                if let Some(frame_pkts) = crate::sip::rfc2435::packetize_jpeg_rtp_into(
-                                    &jpeg_frame,
-                                    &mut out_seq,
-                                    timestamp,
-                                    out_ssrc,
-                                    1200,
-                                    &mut rtp_bufs,
-                                ) {
-                                    let (primary, alt) = *tx_v_targets.borrow();
-                                    for pkt in &rtp_bufs[..frame_pkts] {
-                                        if let Err(e) = video_socket.send_to(pkt, primary).await {
-                                            debug!("Error forwarding RFC 2435 JPEG RTP: {}", e);
-                                            break;
+                                    if let Some(alt_addr) = alt
+                                        && alt_addr != primary {
+                                            let _ = video_socket.send_to(pkt, alt_addr).await;
                                         }
-                                        if let Some(alt_addr) = alt
-                                            && alt_addr != primary {
-                                                let _ = video_socket.send_to(pkt, alt_addr).await;
-                                            }
-                                        pkt_count += 1;
-                                    }
-                                    if pkt_count == 1 || pkt_count.is_multiple_of(300) {
-                                        info!(
-                                            call_id = %call_id_video,
-                                            packets_sent = pkt_count,
-                                            target = %primary,
-                                            "Actively streaming RFC 2435 JPEG RTP to SIP peer"
-                                        );
-                                    }
+                                    pkt_count += 1;
                                 }
                             }
+                        }
 
-                            if stream_buf.len() > 1_000_000 {
-                                stream_buf.clear();
+                        loop {
+                            let jpeg_frame = match jpeg_rx.recv().await {
+                                Ok(frame) => frame,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                    debug!(call_id = %call_id_video, dropped = n, "SIP JPEG receiver lagged; skipping to latest live frame");
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            };
+
+                            let timestamp = base_timestamp.wrapping_add((start_time.elapsed().as_micros() * 9 / 100) as u32);
+                            if let Some(frame_pkts) = crate::sip::rfc2435::packetize_jpeg_rtp_into(
+                                &jpeg_frame,
+                                &mut out_seq,
+                                timestamp,
+                                out_ssrc,
+                                1200,
+                                &mut rtp_bufs,
+                            ) {
+                                let (primary, alt) = *tx_v_targets.borrow();
+                                let mut send_err = false;
+                                for pkt in &rtp_bufs[..frame_pkts] {
+                                    if let Err(e) = video_socket.send_to(pkt, primary).await {
+                                        debug!("Error forwarding RFC 2435 JPEG RTP: {}", e);
+                                        send_err = true;
+                                        break;
+                                    }
+                                    if let Some(alt_addr) = alt
+                                        && alt_addr != primary {
+                                            let _ = video_socket.send_to(pkt, alt_addr).await;
+                                        }
+                                    pkt_count += 1;
+                                }
+                                if send_err {
+                                    break;
+                                }
+                                if pkt_count == 1 || pkt_count.is_multiple_of(300) {
+                                    info!(
+                                        call_id = %call_id_video,
+                                        packets_sent = pkt_count,
+                                        target = %primary,
+                                        "Actively streaming RFC 2435 JPEG RTP to SIP peer"
+                                    );
+                                }
                             }
                         }
                     }));
@@ -818,9 +957,18 @@ impl SipCallSession {
 
         Ok(Self {
             call_id,
+            from,
             local_audio_port,
             local_video_port,
+            audio_codec: audio_codec_kind,
+            audio_pt: negotiated_audio_pt,
+            video_codec: video_codec_out,
+            last_invite_cseq: None,
             dialog: None,
+            audio_targets_tx,
+            video_targets_tx: video_targets_tx_opt,
+            explicit_muted,
+            arbiter,
             tasks,
             transcode_child,
             stream,
@@ -832,7 +980,24 @@ impl SipCallSession {
         self.dialog = Some(dialog);
     }
 
-    /// Stop the call session and release backchannel resources
+    /// Update remote RTP targets (e.g. after an in-dialog re-INVITE)
+    pub fn update_remote_targets(
+        &self,
+        audio: (SocketAddr, Option<SocketAddr>),
+        video: Option<(SocketAddr, Option<SocketAddr>)>,
+    ) {
+        let _ = self.audio_targets_tx.send(audio);
+        if let (Some(tx), Some(v_targets)) = (&self.video_targets_tx, video) {
+            let _ = tx.send(v_targets);
+        }
+    }
+
+    /// Update whether the peer explicitly muted its upstream audio via SDP direction
+    pub fn set_explicit_muted(&self, muted: bool) {
+        self.explicit_muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Stop the call session and release talk ownership if this session holds it
     pub async fn stop(&mut self) {
         for task in &self.tasks {
             task.abort();
@@ -841,7 +1006,7 @@ impl SipCallSession {
         if let Some(mut c) = child.take() {
             let _ = c.kill().await;
         }
-        self.stream.stop_backchannel().await;
+        self.arbiter.release_if_owner(&self.call_id).await;
         info!(call_id = %self.call_id, "SIP call media bridge stopped");
     }
 }
@@ -861,4 +1026,58 @@ impl Drop for SipCallSession {
 #[allow(dead_code)]
 fn find_marker(buf: &[u8], marker: &[u8; 2]) -> Option<usize> {
     memchr::memmem::find(buf, marker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_audio_frame_silence_and_active() {
+        // Software-muted G.711 A-law (0xD5) and Mu-law (0xFF) and L16 (0x0000)
+        assert_eq!(classify_audio_frame(AudioCodecKind::Pcma, 8, &[0xD5; 160]), (false, true));
+        assert_eq!(classify_audio_frame(AudioCodecKind::Pcmu, 0, &[0xFF; 160]), (false, true));
+        assert_eq!(classify_audio_frame(AudioCodecKind::L16_16k, 96, &[0x00; 320]), (false, true));
+
+        // Active speech / mic sample well above threshold (>96)
+        let active_pcma_byte = crate::backchannel::pcm::s16_to_alaw(1200);
+        assert_eq!(classify_audio_frame(AudioCodecKind::Pcma, 8, &[active_pcma_byte; 160]), (true, false));
+
+        let active_pcmu_byte = crate::backchannel::pcm::s16_to_ulaw(-1200);
+        assert_eq!(classify_audio_frame(AudioCodecKind::Pcmu, 0, &[active_pcmu_byte; 160]), (true, false));
+
+        let mut l16_active = [0u8; 320];
+        l16_active[10..12].copy_from_slice(&800i16.to_be_bytes());
+        assert_eq!(classify_audio_frame(AudioCodecKind::L16_16k, 96, &l16_active), (true, false));
+    }
+
+    #[tokio::test]
+    async fn test_talk_arbiter_claim_takeover_and_release() {
+        let stream = Arc::new(Stream::new(
+            "doorbell_test".to_string(),
+            vec!["rtsp://127.0.0.1:8554/doorbell_test".to_string()],
+        ));
+        let arbiter = TalkArbiter::new(stream);
+        assert_eq!(arbiter.current_owner(), None);
+
+        // Panel A claims talk; Panel B try_claim fails without stealing
+        assert!(arbiter.try_claim("call-panel-a").await);
+        assert_eq!(arbiter.current_owner().as_deref(), Some("call-panel-a"));
+        assert!(!arbiter.try_claim("call-panel-b").await);
+        assert_eq!(arbiter.current_owner().as_deref(), Some("call-panel-a"));
+
+        // Non-owner releasing does not disturb Panel A
+        arbiter.release_if_owner("call-panel-b").await;
+        assert_eq!(arbiter.current_owner().as_deref(), Some("call-panel-a"));
+
+        // Panel B explicitly takes over via force_claim
+        arbiter.force_claim("call-panel-b").await;
+        assert_eq!(arbiter.current_owner().as_deref(), Some("call-panel-b"));
+
+        // Releasing Panel A is now a no-op; releasing Panel B clears owner
+        arbiter.release_if_owner("call-panel-a").await;
+        assert_eq!(arbiter.current_owner().as_deref(), Some("call-panel-b"));
+        arbiter.release_if_owner("call-panel-b").await;
+        assert_eq!(arbiter.current_owner(), None);
+    }
 }
