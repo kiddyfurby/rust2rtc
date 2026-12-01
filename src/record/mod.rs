@@ -3,8 +3,8 @@
 use crate::core::MediaKind;
 use crate::ffmpeg::FfmpegManager;
 use crate::mp4::{
-    parse_h264_sps_dimensions, parse_h265_sps, write_standalone_mp4, H264RtpDepacketizer,
-    H265RtpDepacketizer, VideoCodecConfig, VideoSample,
+    parse_h264_sps_dimensions, parse_h265_sps, write_standalone_mp4, AudioCodecConfig,
+    AudioSample, H264RtpDepacketizer, H265RtpDepacketizer, VideoCodecConfig, VideoSample,
 };
 use crate::streams::Stream;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +39,7 @@ struct SegmentJob {
     elapsed: std::time::Duration,
     codec_config: VideoCodecConfig,
     samples: Vec<VideoSample>,
+    audio: Option<(AudioCodecConfig, Vec<AudioSample>)>,
 }
 
 /// Capacity of the single global segment-writer queue.
@@ -75,7 +76,14 @@ fn spawn_segment_writer() -> tokio::sync::mpsc::Sender<SegmentJob> {
                 let tmp_file = job.output_dir.join(format!(".{}@{}.mp4.tmp", job.stream_name, date_str));
                 let write_res = std::fs::File::create(&tmp_file).and_then(|file| {
                     let mut writer = std::io::BufWriter::with_capacity(262144, file);
-                    let bytes = write_standalone_mp4(&mut writer, &job.codec_config, &job.samples, None)?;
+                    let bytes = write_standalone_mp4(
+                        &mut writer,
+                        &job.codec_config,
+                        &job.samples,
+                        job.audio
+                            .as_ref()
+                            .map(|(c, s)| (c, s.as_slice())),
+                    )?;
                     writer.flush()?;
                     Ok(bytes)
                 });
@@ -216,6 +224,28 @@ impl SegmentRecorder {
             let mut cached_h264_cfg: Option<(Vec<u8>, Vec<u8>, VideoCodecConfig)> = None;
             let mut cached_h265_cfg: Option<CachedH265Cfg> = None;
 
+            // Audio capture: subscribe to the audio track (if any) and accumulate
+            // AudioSamples in a shared buffer that we drain at segment cut time.
+            let audio_capture: Option<Arc<tokio::sync::Mutex<AudioCaptureBuf>>> = {
+                let audio_track = self
+                    .stream
+                    .get_tracks()
+                    .await
+                    .into_iter()
+                    .find(|t| t.kind == MediaKind::Audio);
+                if let Some(at) = audio_track {
+                    let buf = Arc::new(tokio::sync::Mutex::new(AudioCaptureBuf::new(at.codec.clone())));
+                    let buf_clone = Arc::clone(&buf);
+                    let stream_name = self.stream_name.clone();
+                    tokio::spawn(async move {
+                        run_audio_capture(stream_name, at, buf_clone).await;
+                    });
+                    Some(buf)
+                } else {
+                    None
+                }
+            };
+
             loop {
                 let packet = tokio::select! {
                     stop_signal = async {
@@ -321,6 +351,24 @@ impl SegmentRecorder {
                 if should_cut {
                     let finished_seg = current_segment.take().unwrap();
 
+                    // Drain any audio accumulated during this segment window.
+                    let audio_opt = if let Some(ref cap) = audio_capture {
+                        let mut cap_buf = cap.lock().await;
+                        let drained = cap_buf.drain();
+                        if !drained.is_empty() {
+                            let cfg = cap_buf.config.clone();
+                            if let Some(cfg) = cfg {
+                                Some((cfg, drained))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     // Resolve codec config (reusing cached dimensions when SPS/PPS/VPS unchanged)
                     let codec_config_opt = if let Some(ref d) = h265_depack {
                         let (vps, sps, pps) = if d.vps.is_some() && d.sps.is_some() && d.pps.is_some() {
@@ -398,6 +446,7 @@ impl SegmentRecorder {
                             elapsed,
                             codec_config,
                             samples: finished_seg.samples,
+                            audio: audio_opt,
                         };
                         // Backpressure from a slow disk can block here (global
                         // writer queue full). While blocked, this recorder stops
@@ -472,6 +521,112 @@ impl SegmentRecorder {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         }
     }
+}
+
+/// Shared audio sample buffer for the recorder: the audio capture worker pushes
+/// `AudioSample`s here; the video recorder drains them at segment cut time.
+pub struct AudioCaptureBuf {
+    pub config: Option<AudioCodecConfig>,
+    samples: Vec<AudioSample>,
+    clock_rate: u32,
+    last_rtp_ts: Option<u32>,
+    transcoder: Option<crate::audio::AudioTranscoder>,
+    is_aac: bool,
+}
+
+impl AudioCaptureBuf {
+    fn new(codec: crate::core::Codec) -> Self {
+        let name = codec.name.to_uppercase();
+        let is_aac = name.contains("AAC") || name.contains("MP4A") || name.contains("MPEG4-GENERIC");
+        let config = if is_aac {
+            let asc = crate::mp4::parse_aac_config(
+                codec.fmtp.as_deref(),
+                codec.clock_rate,
+                codec.channels.unwrap_or(1) as usize,
+            );
+            Some(AudioCodecConfig::Aac {
+                channels: codec.channels.unwrap_or(1) as u16,
+                sample_rate: codec.clock_rate,
+                config: asc,
+            })
+        } else {
+            Some(AudioCodecConfig::Opus {
+                channels: 2,
+                sample_rate: 48000,
+            })
+        };
+        let transcoder = if is_aac {
+            None
+        } else {
+            crate::audio::AudioTranscoder::new(&codec).ok()
+        };
+        Self {
+            config,
+            samples: Vec::with_capacity(128),
+            clock_rate: codec.clock_rate.max(1),
+            last_rtp_ts: None,
+            transcoder,
+            is_aac,
+        }
+    }
+
+    fn push(&mut self, packet: &crate::core::RtpPacket) {
+        let mut opus_scratch: Vec<crate::core::RtpPacket> = Vec::with_capacity(4);
+        if let Some(tc) = self.transcoder.as_mut() {
+            tc.process_packet_into(packet, &mut opus_scratch);
+            for op in &opus_scratch {
+                let payload = op.payload();
+                if payload.is_empty() {
+                    continue;
+                }
+                self.samples.push(AudioSample {
+                    duration: 960,
+                    data: payload.to_vec(),
+                });
+            }
+        } else if self.is_aac {
+            let frame = crate::mp4::extract_aac_frame(packet.payload());
+            if frame.is_empty() {
+                return;
+            }
+            let dur = if let Some(last) = self.last_rtp_ts {
+                let d = packet.timestamp.wrapping_sub(last);
+                if d > 0 && d < self.clock_rate * 2 { d } else { 1024 }
+            } else {
+                1024
+            };
+            self.last_rtp_ts = Some(packet.timestamp);
+            self.samples.push(AudioSample {
+                duration: dur,
+                data: frame.to_vec(),
+            });
+        }
+    }
+
+    fn drain(&mut self) -> Vec<AudioSample> {
+        std::mem::take(&mut self.samples)
+    }
+}
+
+async fn run_audio_capture(
+    stream_name: String,
+    atrack: Arc<crate::core::Track>,
+    buf: Arc<tokio::sync::Mutex<AudioCaptureBuf>>,
+) {
+    let mut rx = atrack.subscribe();
+    loop {
+        match rx.recv().await {
+            Ok(packet) => {
+                let mut guard = buf.lock().await;
+                guard.push(&packet);
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                warn!(stream = %stream_name, lagged = n, "Recorder audio capture lagged");
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    info!(stream = %stream_name, "Recorder audio capture worker terminated");
 }
 
 pub struct RecordManager {
@@ -896,6 +1051,48 @@ fn status_reports_active(body: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_audio_capture_buf_pcma_produces_opus() {
+        // PCMA 8kHz mono track -> Opus transcoding path.
+        let codec = crate::core::Codec::new_pcma();
+        let mut buf = AudioCaptureBuf::new(codec);
+        assert!(matches!(buf.config, Some(AudioCodecConfig::Opus { .. })));
+
+        // 20ms of PCMA = 160 bytes; marker bit set.
+        let pkt = crate::core::RtpPacket::create(8, 1, 0, 1234, true, &[0xD5; 160]);
+        buf.push(&pkt);
+        let drained = buf.drain();
+        assert!(!drained.is_empty(), "PCMA push must yield Opus samples");
+        assert!(drained.iter().all(|s| s.duration == 960));
+        // Buffer is empty after drain.
+        assert!(buf.drain().is_empty());
+    }
+
+    #[test]
+    fn test_audio_capture_buf_aac_remux() {
+        // AAC 16kHz mono track -> remux path (no transcoder).
+        let codec = crate::core::Codec::new_aac();
+        let mut buf = AudioCaptureBuf::new(codec);
+        assert!(matches!(buf.config, Some(AudioCodecConfig::Aac { .. })));
+
+        // RFC 3640 AAC-hbr payload: AU-headers-length(2 bytes) + AU-header(2 bytes) + AU data.
+        // au_headers_len = 16 bits => 2 bytes; AU size = 4 bytes (header>>3).
+        let au_data = [0x21u8, 0x00, 0x49, 0x90];
+        let au_size = au_data.len() as u16;
+        let au_header: u16 = (au_size << 3) | 0x7; // size + index
+        let mut payload = Vec::with_capacity(4 + au_data.len());
+        payload.extend_from_slice(&16u16.to_be_bytes()); // AU-headers-length in bits
+        payload.extend_from_slice(&au_header.to_be_bytes());
+        payload.extend_from_slice(&au_data);
+
+        let pkt = crate::core::RtpPacket::create(96, 1, 0, 1234, true, &payload);
+        buf.push(&pkt);
+        let drained = buf.drain();
+        assert_eq!(drained.len(), 1, "one AAC access unit expected");
+        assert_eq!(drained[0].data, au_data.to_vec());
+        assert_eq!(drained[0].duration, 1024); // first packet default
+    }
 
     #[test]
     fn test_status_reports_active() {

@@ -1619,7 +1619,7 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                     };
                     let client_codecs_str = client_codecs.join(",");
 
-                    let allow_audio = has_audio && client_codecs_str.contains("mp4a");
+                    let allow_audio = has_audio && (client_codecs_str.contains("mp4a") || client_codecs_str.contains("opus"));
                     let copy_audio = has_aac && allow_audio;
                     let transcode_audio = !has_aac && allow_audio;
 
@@ -1668,10 +1668,20 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                     let h264_avc1 = format!("avc1.{}", h264_profile_level);
 
                     let mime = if use_native_fmp4 {
-                        if has_h265 {
-                            format!("video/mp4; codecs=\"{}\"", h265_codec_str)
+                        // When audio is present the mime must declare both codecs so
+                        // MSE SourceBuffer accepts the fMP4 fragments. The audio
+                        // codec in the fMP4 is AAC when we remux an AAC source,
+                        // otherwise Opus (transcoded from PCMA/PCMU).
+                        let audio_codec_str = if allow_audio {
+                            if has_aac { "mp4a.40.2" } else { "opus" }
                         } else {
-                            format!("video/mp4; codecs=\"{}\"", h264_avc1)
+                            ""
+                        };
+                        let vcodec = if has_h265 { h265_codec_str.as_str() } else { h264_avc1.as_str() };
+                        if allow_audio {
+                            format!("video/mp4; codecs=\"{},{}\"", vcodec, audio_codec_str)
+                        } else {
+                            format!("video/mp4; codecs=\"{}\"", vcodec)
                         }
                     } else if has_h265 {
                         if client_codecs_str.contains("hvc1") {
@@ -1715,11 +1725,32 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                     if use_native_fmp4 {
                         // Pure-Rust in-process fMP4 multiplexer shared across concurrent MSE viewers
                         let vtrack = video_track.unwrap();
-                        let broadcaster = stream.get_or_create_mse_broadcaster(vtrack, has_h265);
-                        info!(stream = %stream_name, is_hevc = has_h265, "Subscribing to shared pure-Rust MSE fMP4 broadcaster");
+                        // Pick the audio track + mode for this stream — only when the
+                        // client actually negotiated audio (`mp4a`/`opus` in codecs).
+                        let tracks_now = stream.get_tracks().await;
+                        let atrack = if allow_audio {
+                            tracks_now.iter().find(|t| t.kind == MediaKind::Audio).cloned()
+                        } else {
+                            None
+                        };
+                        let audio_mode = atrack.as_ref().map(|t| {
+                            let name = t.codec.name.to_uppercase();
+                            if name.contains("AAC") || name.contains("MP4A") || name.contains("MPEG4-GENERIC") {
+                                crate::streams::MseAudioMode::AacRemux
+                            } else {
+                                crate::streams::MseAudioMode::OpusTranscode
+                            }
+                        });
+                        let broadcaster = stream.get_or_create_mse_broadcaster(
+                            vtrack, has_h265, atrack, audio_mode,
+                        );
+                        info!(stream = %stream_name, is_hevc = has_h265, has_audio = broadcaster.audio_tx.is_some(), "Subscribing to shared pure-Rust MSE fMP4 broadcaster");
 
                         mse_handle = Some(tokio::spawn(async move {
                             let mut rx = broadcaster.tx.subscribe();
+                            // Optional audio fragment subscription when the client
+                            // negotiated `mp4a`/`opus` and the stream has audio.
+                            let mut audio_rx = broadcaster.audio_tx.as_ref().map(|t| t.subscribe());
                             let mut sent_init = false;
                             let mut last_sent_seq: Option<u32> = None;
 
@@ -1742,37 +1773,63 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                             }
 
                             loop {
-                                match rx.recv().await {
-                                    Ok(frame) => {
-                                        if let Some(last) = last_sent_seq
-                                            && frame.seq.wrapping_sub(last) as i32 <= 0
-                                        {
-                                            continue;
-                                        }
-                                        if !sent_init {
-                                            if !frame.is_keyframe {
-                                                continue;
-                                            }
-                                            let init_opt = broadcaster.init_segment.read().unwrap().clone();
-                                            if let Some(init_bytes) = init_opt {
-                                                if tx_mse.send(Message::Binary(init_bytes)).await.is_err() {
+                                // Interleave audio fragments with video fragments so
+                                // both tracks advance in decode order.
+                                tokio::select! {
+                                    vframe = rx.recv() => {
+                                        match vframe {
+                                            Ok(frame) => {
+                                                if let Some(last) = last_sent_seq
+                                                    && frame.seq.wrapping_sub(last) as i32 <= 0
+                                                {
+                                                    continue;
+                                                }
+                                                if !sent_init {
+                                                    if !frame.is_keyframe {
+                                                        continue;
+                                                    }
+                                                    let init_opt = broadcaster.init_segment.read().unwrap().clone();
+                                                    if let Some(init_bytes) = init_opt {
+                                                        if tx_mse.send(Message::Binary(init_bytes)).await.is_err() {
+                                                            break;
+                                                        }
+                                                        sent_init = true;
+                                                    } else {
+                                                        continue;
+                                                    }
+                                                }
+                                                last_sent_seq = Some(frame.seq);
+                                                if tx_mse.send(Message::Binary(frame.data)).await.is_err() {
                                                     break;
                                                 }
-                                                sent_init = true;
-                                            } else {
-                                                continue;
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                                                tracing::warn!(stream = %stream_name, lagged = n, "MSE client lagged; waiting for next keyframe");
+                                                last_sent_seq = None;
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                        }
+                                    }
+                                    aframe = async {
+                                        match audio_rx.as_mut() {
+                                            Some(r) => r.recv().await,
+                                            None => std::future::pending().await,
+                                        }
+                                    } => {
+                                        match aframe {
+                                            Ok(af) => {
+                                                if tx_mse.send(Message::Binary(af.data)).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                                // Audio lag is non-fatal; skip to next fragment.
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                                audio_rx = None;
                                             }
                                         }
-                                        last_sent_seq = Some(frame.seq);
-                                        if tx_mse.send(Message::Binary(frame.data)).await.is_err() {
-                                            break;
-                                        }
                                     }
-                                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                                        tracing::warn!(stream = %stream_name, lagged = n, "MSE client lagged; waiting for next keyframe");
-                                        last_sent_seq = None;
-                                    }
-                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                 }
                             }
                         }));

@@ -20,11 +20,36 @@ pub struct MseFrame {
     pub data: Bytes,
 }
 
+/// One fMP4 media segment carrying audio samples for the MSE audio track
+/// (track_id=2 in the init segment's `moov`).
+#[derive(Clone, Debug)]
+pub struct MseAudioFrame {
+    /// Base decode time in the audio track's timescale units.
+    pub base_decode_time: u64,
+    /// Per-sample duration in timescale units.
+    pub sample_duration: u32,
+    /// Raw fMP4 fragment bytes (moof+mdat).
+    pub data: Bytes,
+}
+
 pub struct MseBroadcaster {
     pub is_hevc: bool,
     pub init_segment: Arc<std::sync::RwLock<Option<Bytes>>>,
     pub gop_segments: Arc<std::sync::RwLock<Vec<(u32, Bytes)>>>,
     pub tx: broadcast::Sender<MseFrame>,
+    /// Optional audio track configuration advertised in the init segment.
+    pub audio_codec: Option<crate::mp4::AudioCodecConfig>,
+    /// Broadcast of audio fMP4 fragments; `None` when the stream has no audio.
+    pub audio_tx: Option<broadcast::Sender<MseAudioFrame>>,
+}
+
+/// What kind of audio the MSE audio track carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MseAudioMode {
+    /// Remux AAC access units directly (no transcoding).
+    AacRemux,
+    /// Transcode to Opus via `AudioTranscoder` (PCMA/PCMU/other).
+    OpusTranscode,
 }
 
 pub struct SipJpegBroadcaster {
@@ -637,18 +662,53 @@ impl Stream {
     }
 
     /// Get or dynamically spawn a shared in-process MSE fMP4 broadcaster for a video track.
+    /// `audio_track` is the stream's audio `Track` (if any); `audio_mode` decides
+    /// remux vs transcode. The returned broadcaster exposes `audio_tx` for
+    /// clients that negotiated audio.
     pub fn get_or_create_mse_broadcaster(
         self: &Arc<Self>,
         vtrack: Arc<Track>,
         is_hevc: bool,
+        audio_track: Option<Arc<Track>>,
+        audio_mode: Option<MseAudioMode>,
     ) -> Arc<MseBroadcaster> {
         let mut guard = self.mse_broadcaster.lock().unwrap();
         if let Some(ref existing) = *guard
             && existing.is_hevc == is_hevc
             && existing.tx.receiver_count() > 0
+            // Recreate when a client now wants audio but the shared broadcaster
+            // was started video-only.
+            && (audio_track.is_none() || existing.audio_tx.is_some())
         {
             return Arc::clone(existing);
         }
+
+        // Decide the audio codec config for the init segment up-front so the
+        // `moov` declares the right sample entry before any fragment arrives.
+        let (audio_codec, audio_tx) = if let (Some(atrack), Some(mode)) = (&audio_track, audio_mode) {
+            let cfg = match mode {
+                MseAudioMode::AacRemux => {
+                    let asc = crate::mp4::parse_aac_config(
+                        atrack.codec.fmtp.as_deref(),
+                        atrack.codec.clock_rate,
+                        atrack.codec.channels.unwrap_or(1) as usize,
+                    );
+                    crate::mp4::AudioCodecConfig::Aac {
+                        channels: atrack.codec.channels.unwrap_or(1) as u16,
+                        sample_rate: atrack.codec.clock_rate,
+                        config: asc,
+                    }
+                }
+                MseAudioMode::OpusTranscode => crate::mp4::AudioCodecConfig::Opus {
+                    channels: 2,
+                    sample_rate: 48000,
+                },
+            };
+            let (atx, _arx) = broadcast::channel::<MseAudioFrame>(256);
+            (Some(cfg), Some(atx))
+        } else {
+            (None, None)
+        };
 
         let (tx, _rx) = broadcast::channel::<MseFrame>(64);
         let init_segment = Arc::new(std::sync::RwLock::new(None));
@@ -658,13 +718,25 @@ impl Stream {
             init_segment: Arc::clone(&init_segment),
             gop_segments: Arc::clone(&gop_segments),
             tx: tx.clone(),
+            audio_codec: audio_codec.clone(),
+            audio_tx: audio_tx.clone(),
         });
         *guard = Some(Arc::clone(&broadcaster));
         drop(guard);
 
+        // Spawn the audio fragment worker when an audio track + mode were given.
+        if let (Some(atrack), Some(atx), Some(acfg)) = (audio_track, audio_tx, audio_codec.clone()) {
+            let stream_name = self.name.clone();
+            let init_segment_w = Arc::clone(&init_segment);
+            tokio::spawn(async move {
+                run_mse_audio_worker(stream_name, atrack, acfg, atx, init_segment_w).await;
+            });
+        }
+
         let stream_name = self.name.clone();
         let slot = Arc::clone(&self.mse_broadcaster);
         let broadcaster_weak = Arc::downgrade(&broadcaster);
+        let audio_codec_for_worker = broadcaster.audio_codec.clone();
 
         tokio::spawn(async move {
             info!(stream = %stream_name, is_hevc = is_hevc, "Starting shared pure-Rust MSE fMP4 broadcaster");
@@ -742,7 +814,17 @@ impl Stream {
                             }
                             if let (Some(vps), Some(sps), Some(pps)) = (&depacketizer.vps, &depacketizer.sps, &depacketizer.pps) {
                                 let (w, h, _) = crate::mp4::parse_h265_sps(sps);
-                                let init_bytes = Bytes::from(crate::mp4::make_h265_init_segment(vps, sps, pps, w, h));
+                                let vcfg = crate::mp4::VideoCodecConfig::H265 {
+                                    vps: vps.clone(),
+                                    sps: sps.clone(),
+                                    pps: pps.clone(),
+                                    width: w,
+                                    height: h,
+                                };
+                                let init_bytes = Bytes::from(crate::mp4::make_av_init_segment(
+                                    &vcfg,
+                                    audio_codec_for_worker.as_ref(),
+                                ));
                                 *init_segment.write().unwrap() = Some(init_bytes);
                                 sent_init = true;
                             } else {
@@ -839,7 +921,16 @@ impl Stream {
                             }
                             if let (Some(sps), Some(pps)) = (&depacketizer.sps, &depacketizer.pps) {
                                 let (w, h) = crate::mp4::parse_h264_sps_dimensions(sps);
-                                let init_bytes = Bytes::from(crate::mp4::make_h264_init_segment(sps, pps, w, h));
+                                let vcfg = crate::mp4::VideoCodecConfig::H264 {
+                                    sps: sps.clone(),
+                                    pps: pps.clone(),
+                                    width: w,
+                                    height: h,
+                                };
+                                let init_bytes = Bytes::from(crate::mp4::make_av_init_segment(
+                                    &vcfg,
+                                    audio_codec_for_worker.as_ref(),
+                                ));
                                 *init_segment.write().unwrap() = Some(init_bytes);
                                 sent_init = true;
                             } else {
@@ -1319,6 +1410,191 @@ impl StreamManager {
         let mut map = self.streams.write().await;
         map.remove(name).is_some()
     }
+}
+
+/// Audio worker feeding `MseAudioFrame`s for the MSE fMP4 audio track.
+///
+/// For `AudioCodecConfig::Aac` it remuxes raw AAC access units extracted from
+/// RTP (RFC 3640 AU-header or raw payload). For `AudioCodecConfig::Opus` it
+/// runs `AudioTranscoder` and strips the RTP header off each Opus packet.
+///
+/// Samples are batched into one fMP4 fragment per `AUDIO_FRAGMENT_SAMPLES`
+/// samples (or on a >500 ms timestamp gap) to bound fragment count.
+async fn run_mse_audio_worker(
+    stream_name: String,
+    atrack: Arc<Track>,
+    audio_cfg: crate::mp4::AudioCodecConfig,
+    atx: broadcast::Sender<MseAudioFrame>,
+    _init_segment_w: Arc<std::sync::RwLock<Option<Bytes>>>,
+) {
+    use crate::core::RtpPacket;
+    use crate::mp4::{AudioCodecConfig, AudioSample};
+
+    let clock_rate = atrack.codec.clock_rate.max(1);
+    let is_aac = matches!(audio_cfg, AudioCodecConfig::Aac { .. });
+    let is_opus_cfg = matches!(audio_cfg, AudioCodecConfig::Opus { .. });
+
+    let mut rx = atrack.subscribe();
+    // Drain stale packets so we start at the live edge.
+    while rx.try_recv().is_ok() {}
+
+    let mut transcoder = if is_opus_cfg {
+        match crate::audio::AudioTranscoder::new(&atrack.codec) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                tracing::error!(stream = %stream_name, error = %e, "MSE audio: Opus transcoder init failed");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    // Per-fragment batching state.
+    const AUDIO_FRAGMENT_SAMPLES: usize = 50; // ~1s of 20ms frames, or ~0.5s of AAC frames
+    let mut pending: Vec<AudioSample> = Vec::with_capacity(AUDIO_FRAGMENT_SAMPLES);
+    let mut frag_start_decode_time: u64 = 0;
+    let mut frag_duration_sum: u64 = 0;
+    let mut last_rtp_ts: Option<u32> = None;
+    let mut seq: u32 = 1;
+    let mut idle_seconds: u32 = 0;
+    let mut idle_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + tokio::time::Duration::from_secs(1),
+        tokio::time::Duration::from_secs(1),
+    );
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // For AAC remux we need each sample's duration in the *audio track
+    // timescale* (the mdhd timescale = codec clock_rate for AAC; for Opus the
+    // OpusSampleEntry declares sample_rate but the track timescale we wrote is
+    // cfg.sample_rate() = 48000).
+    let track_timescale: u64 = audio_cfg.sample_rate().max(1) as u64;
+
+    loop {
+        let packet = tokio::select! {
+            res = rx.recv() => match res {
+                Ok(p) => p,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(stream = %stream_name, lagged = n, "MSE audio subscriber lagged");
+                    pending.clear();
+                    last_rtp_ts = None;
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            _ = idle_tick.tick() => {
+                if atx.receiver_count() == 0 {
+                    idle_seconds += 1;
+                    if idle_seconds >= 8 {
+                        info!(stream = %stream_name, "No active MSE audio consumers for 8s, stopping audio worker");
+                        break;
+                    }
+                } else {
+                    idle_seconds = 0;
+                }
+                // Flush a partial fragment on idle so audio isn't starved.
+                if !pending.is_empty() {
+                    flush_audio_fragment(&atx, &mut pending, &mut frag_start_decode_time,
+                                         frag_duration_sum, track_timescale, &mut seq);
+                    frag_duration_sum = 0;
+                }
+                continue;
+            }
+        };
+
+        // Produce zero or more AudioSamples from this RTP packet.
+        let mut opus_scratch: Vec<RtpPacket> = Vec::with_capacity(4);
+        let samples_out: &mut Vec<AudioSample> = &mut pending;
+
+        if let Some(tc) = transcoder.as_mut() {
+            // Opus path: RTP in -> Opus RTP out -> strip header -> AudioSample
+            opus_scratch.clear();
+            tc.process_packet_into(&packet, &mut opus_scratch);
+            for op in &opus_scratch {
+                let payload = op.payload();
+                if payload.is_empty() {
+                    continue;
+                }
+                // Each Opus RTP packet = one Opus frame; duration 960 @48kHz.
+                let dur = 960u32;
+                samples_out.push(AudioSample {
+                    duration: dur,
+                    data: payload.to_vec(),
+                });
+                frag_duration_sum += dur as u64;
+            }
+        } else if is_aac {
+            // AAC remux: extract raw AU from RFC3640 AU-header or raw payload.
+            let dur = if let Some(last) = last_rtp_ts {
+                let d = packet.timestamp.wrapping_sub(last);
+                if d > 0 && d < clock_rate * 2 { d } else { 1024 }
+            } else {
+                1024
+            };
+            last_rtp_ts = Some(packet.timestamp);
+            let frame = crate::mp4::extract_aac_frame(packet.payload());
+            if frame.is_empty() {
+                continue;
+            }
+            samples_out.push(AudioSample {
+                duration: dur,
+                data: frame.to_vec(),
+            });
+            frag_duration_sum += dur as u64;
+        } else {
+            continue;
+        }
+
+        // Flush fragment when we have enough samples.
+        if pending.len() >= AUDIO_FRAGMENT_SAMPLES {
+            flush_audio_fragment(&atx, &mut pending, &mut frag_start_decode_time,
+                                 frag_duration_sum, track_timescale, &mut seq);
+            frag_duration_sum = 0;
+        }
+    }
+
+    // Final flush on shutdown.
+    if !pending.is_empty() {
+        flush_audio_fragment(&atx, &mut pending, &mut frag_start_decode_time,
+                             frag_duration_sum, track_timescale, &mut seq);
+    }
+    info!(stream = %stream_name, "MSE audio worker terminated");
+}
+
+/// Emit one fMP4 audio fragment containing all `pending` samples, then clear.
+/// `frag_duration_sum` is the total duration of the fragment in timescale units
+/// (used as the per-sample duration approximation is NOT what we want — instead
+/// we pass the *average* per-sample duration). For simplicity each sample in a
+/// fragment gets `frag_duration_sum / count` ticks; this is exact for CBR audio.
+fn flush_audio_fragment(
+    atx: &broadcast::Sender<MseAudioFrame>,
+    pending: &mut Vec<crate::mp4::AudioSample>,
+    frag_start_decode_time: &mut u64,
+    frag_duration_sum: u64,
+    _track_timescale: u64,
+    seq: &mut u32,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let count = pending.len() as u64;
+    // Per-sample duration = total / count (all samples in a fragment are equal
+    // duration for both AAC-CBR and Opus-20ms).
+    let per_sample = (frag_duration_sum / count).max(1) as u32;
+    let data = crate::mp4::make_audio_media_segment(
+        *seq,
+        *frag_start_decode_time,
+        per_sample,
+        pending,
+    );
+    *seq = seq.wrapping_add(1);
+    *frag_start_decode_time += frag_duration_sum;
+    pending.clear();
+    let _ = atx.send(MseAudioFrame {
+        base_decode_time: *frag_start_decode_time - frag_duration_sum,
+        sample_duration: per_sample,
+        data: Bytes::from(data),
+    });
 }
 
 #[cfg(test)]

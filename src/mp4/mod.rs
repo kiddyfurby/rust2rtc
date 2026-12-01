@@ -110,6 +110,12 @@ pub enum AudioCodecConfig {
         sample_rate: u32,
         config: Vec<u8>,
     },
+    /// Opus in MP4 (RFC 7845 `OpusSampleEntry` + `dOps`). Channels/sample_rate
+    /// describe the *decoder output*; Opus RTP clock is always 48 kHz.
+    Opus {
+        channels: u16,
+        sample_rate: u32,
+    },
     Pcma {
         channels: u16,
         sample_rate: u32,
@@ -124,6 +130,7 @@ impl AudioCodecConfig {
     pub fn sample_rate(&self) -> u32 {
         match self {
             Self::Aac { sample_rate, .. } => *sample_rate,
+            Self::Opus { sample_rate, .. } => *sample_rate,
             Self::Pcma { sample_rate, .. } => *sample_rate,
             Self::Pcmu { sample_rate, .. } => *sample_rate,
         }
@@ -132,8 +139,18 @@ impl AudioCodecConfig {
     pub fn channels(&self) -> u16 {
         match self {
             Self::Aac { channels, .. } => *channels,
+            Self::Opus { channels, .. } => *channels,
             Self::Pcma { channels, .. } => *channels,
             Self::Pcmu { channels, .. } => *channels,
+        }
+    }
+
+    /// MIME codecs parameter fragment for fMP4/MSE (e.g. `mp4a.40.2`, `opus`).
+    pub fn mime_codec(&self) -> &'static str {
+        match self {
+            Self::Aac { .. } => "mp4a.40.2",
+            Self::Opus { .. } => "opus",
+            Self::Pcma { .. } | Self::Pcmu { .. } => "mp4a.40.2",
         }
     }
 }
@@ -287,6 +304,36 @@ pub fn write_audio_stsd(writer: &mut BoxWriter, codec: &AudioCodecConfig) {
 
             writer.end_box(esds_pos);
             writer.end_box(mp4a_pos);
+        }
+        AudioCodecConfig::Opus {
+            channels,
+            sample_rate,
+        } => {
+            // OpusSampleEntry (RFC 7845 §5.1): 'Opus' box with 6 reserved +
+            // data_ref_idx + 8 reserved + channelcount(2) + samplesize(2) +
+            // pre_defined(2) + reserved(2) + samplerate(4, 16.16) then 'dOps'.
+            let opus_pos = writer.start_box(b"Opus");
+            writer.put_zeros(6);
+            writer.put_u16(1);
+            writer.put_zeros(8);
+            writer.put_u16(*channels);
+            writer.put_u16(16);
+            writer.put_u32(0); // pre_defined + reserved
+            writer.put_u32(*sample_rate << 16);
+
+            // 'dOps' (full box): version/flags + pre_skip(2) + input_sample_rate(4)
+            // + output_gain(2) + channel_mapping_family(1) + stream_count(1) +
+            // coupled_count(1) + channel_mapping[N]
+            let dops_pos = writer.start_full_box(b"dOps", 0, 0);
+            writer.put_u16(312); // pre_skip: 6.5 ms @ 48 kHz
+            writer.put_u32(*sample_rate);
+            writer.put_u16(0); // output gain
+            writer.put_u8(0); // channel_mapping_family = 0 (mono/stereo)
+            writer.put_u8(0); // stream_count - 1
+            writer.put_u8((*channels > 1) as u8); // coupled_count - 1
+            // channel_mapping: for family 0 with <=2 channels, omitted (defined implicitly)
+            writer.end_box(dops_pos);
+            writer.end_box(opus_pos);
         }
         AudioCodecConfig::Pcma {
             channels,
@@ -728,8 +775,35 @@ pub fn build_standalone_mp4(
     buf
 }
 
-fn make_fmp4_init_segment(codec: &VideoCodecConfig) -> Vec<u8> {
-    let mut writer = BoxWriter::with_capacity(1024);
+fn write_audio_trak_fmp4(writer: &mut BoxWriter, codec: &AudioCodecConfig) {
+    // 'trak' box for audio (Track ID = 2)
+    let trak_pos = writer.start_box(b"trak");
+    write_tkhd(writer, 2, 0, 0x0100, 0, 0); // volume = 1.0
+
+    let mdia_pos = writer.start_box(b"mdia");
+    write_mdhd(writer, codec.sample_rate(), 0);
+    write_hdlr(writer, b"soun", b"SoundHandler\0");
+
+    let minf_pos = writer.start_box(b"minf");
+    writer.write_full_box(b"smhd", 0, 0, &[0u8; 4]);
+    write_dinf(writer);
+
+    let stbl_pos = writer.start_box(b"stbl");
+    write_audio_stsd(writer, codec);
+
+    writer.write_full_box(b"stts", 0, 0, &[0u8; 4]);
+    writer.write_full_box(b"stsc", 0, 0, &[0u8; 4]);
+    writer.write_full_box(b"stsz", 0, 0, &[0u8; 8]);
+    writer.write_full_box(b"stco", 0, 0, &[0u8; 4]);
+
+    writer.end_box(stbl_pos);
+    writer.end_box(minf_pos);
+    writer.end_box(mdia_pos);
+    writer.end_box(trak_pos);
+}
+
+fn make_fmp4_init_segment_av(codec: &VideoCodecConfig, audio: Option<&AudioCodecConfig>) -> Vec<u8> {
+    let mut writer = BoxWriter::with_capacity(if audio.is_some() { 2048 } else { 1024 });
 
     // 1. 'ftyp' box
     let ftyp_pos = writer.start_box(b"ftyp");
@@ -740,7 +814,7 @@ fn make_fmp4_init_segment(codec: &VideoCodecConfig) -> Vec<u8> {
 
     // 2. 'moov' box
     let moov_pos = writer.start_box(b"moov");
-    write_mvhd(&mut writer, 0, 2);
+    write_mvhd(&mut writer, 0, if audio.is_some() { 3 } else { 2 });
 
     // 'trak' box (Video Track ID = 1)
     let trak_pos = writer.start_box(b"trak");
@@ -778,6 +852,11 @@ fn make_fmp4_init_segment(codec: &VideoCodecConfig) -> Vec<u8> {
     writer.end_box(mdia_pos);
     writer.end_box(trak_pos);
 
+    // 'trak' box (Audio Track ID = 2, optional)
+    if let Some(acfg) = audio {
+        write_audio_trak_fmp4(&mut writer, acfg);
+    }
+
     // 'mvex' box (Movie Extends)
     let mvex_pos = writer.start_box(b"mvex");
     let trex_pos = writer.start_full_box(b"trex", 0, 0);
@@ -787,10 +866,29 @@ fn make_fmp4_init_segment(codec: &VideoCodecConfig) -> Vec<u8> {
     writer.put_u32(0); // default_sample_size = 0
     writer.put_u32(0); // default_sample_flags = 0
     writer.end_box(trex_pos);
+
+    if audio.is_some() {
+        let trex2_pos = writer.start_full_box(b"trex", 0, 0);
+        writer.put_u32(2); // track_id = 2
+        writer.put_u32(1); // default_sample_description_index = 1
+        // Opus: 960 ticks @ 48kHz per 20ms; AAC: 1024 @ track rate. Use a safe default.
+        writer.put_u32(match audio.unwrap() {
+            AudioCodecConfig::Opus { .. } => 960,
+            _ => 1024,
+        });
+        writer.put_u32(0); // default_sample_size = 0
+        writer.put_u32(0); // default_sample_flags = 0
+        writer.end_box(trex2_pos);
+    }
+
     writer.end_box(mvex_pos);
 
     writer.end_box(moov_pos);
     writer.buf
+}
+
+fn make_fmp4_init_segment(codec: &VideoCodecConfig) -> Vec<u8> {
+    make_fmp4_init_segment_av(codec, None)
 }
 
 /// Generate ISO BMFF Initialization Segment (`ftyp` + `moov`) for H.264
@@ -801,6 +899,16 @@ pub fn make_h264_init_segment(sps: &[u8], pps: &[u8], width: u32, height: u32) -
         width,
         height,
     })
+}
+
+/// Generate an fMP4 init segment carrying both a video track and (optionally)
+/// an audio track. Used by the MSE broadcaster so a single `moov` declares
+/// `avc1`/`hvc1` + `mp4a`/`Opus` sample entries.
+pub fn make_av_init_segment(
+    codec: &VideoCodecConfig,
+    audio: Option<&AudioCodecConfig>,
+) -> Vec<u8> {
+    make_fmp4_init_segment_av(codec, audio)
 }
 
 /// Generate ISO BMFF Media Segment (`moof` + `mdat`) containing a video frame
@@ -874,6 +982,78 @@ pub fn make_h264_media_segment(
     for nalu in nalus {
         writer.buf.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
         writer.buf.extend_from_slice(nalu);
+    }
+
+    writer.buf
+}
+
+/// Generate ISO BMFF Media Segment (`moof` + `mdat`) containing audio samples
+/// for track_id=2. `samples` are raw codec frames (AAC access units or Opus
+/// packets); `duration` is per-sample duration in the audio track's timescale
+/// units passed via `sample_duration` (caller supplies; typically constant).
+/// Returns empty when `samples` is empty.
+pub fn make_audio_media_segment(
+    seq: u32,
+    base_decode_time: u64,
+    sample_duration: u32,
+    samples: &[AudioSample],
+) -> Vec<u8> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+
+    let total_size: usize = samples.iter().map(|s| s.data.len()).sum();
+    let mut writer = BoxWriter::with_capacity(160 + total_size);
+
+    // 1. 'moof' box
+    let moof_pos = writer.start_box(b"moof");
+
+    // 'mfhd' box
+    writer.write_full_box(b"mfhd", 0, 0, &seq.to_be_bytes());
+
+    // 'traf' box
+    let traf_pos = writer.start_box(b"traf");
+
+    // 'tfhd' box (Track Fragment Header: track_id=2)
+    writer.write_full_box(b"tfhd", 0, 0x020000, &2u32.to_be_bytes());
+
+    // 'tfdt' box (Base Media Decode Time)
+    writer.write_full_box(b"tfdt", 1, 0, &base_decode_time.to_be_bytes());
+
+    // 'trun' box — one entry per audio sample.
+    // Flags 0x000305: data-offset-present(0x1) + first-sample-flags-present(0x4)
+    // + sample-duration-present(0x100) + sample-size-present(0x200).
+    let sample_count = samples.len() as u32;
+    // trun payload: sample_count(4) + data_offset(4) + first_sample_flags(4) +
+    // per-sample [duration(4) + size(4)]
+    let mut trun_payload = Vec::with_capacity(12 + samples.len() * 8);
+    trun_payload.extend_from_slice(&sample_count.to_be_bytes());
+    trun_payload.extend_from_slice(&0u32.to_be_bytes()); // data_offset placeholder
+    trun_payload.extend_from_slice(&0x02000000u32.to_be_bytes()); // first_sample_flags: depends_on=2
+    for s in samples {
+        trun_payload.extend_from_slice(&sample_duration.to_be_bytes());
+        trun_payload.extend_from_slice(&(s.data.len() as u32).to_be_bytes());
+    }
+
+    let trun_box_pos = writer.buf.len();
+    writer.write_full_box(b"trun", 0, 0x000305, &trun_payload);
+    writer.end_box(traf_pos);
+    writer.end_box(moof_pos);
+
+    // Patch data_offset inside trun: moof_len + 8 (mdat header)
+    let moof_len = writer.buf.len();
+    let data_offset = (moof_len + 8) as i32;
+    // trun box layout: [4 size][4 "trun"][1 ver][3 flags][payload...]
+    // payload starts at trun_box_pos + 12; data_offset is payload[4..8]
+    let offset_pos = trun_box_pos + 12 + 4;
+    writer.buf[offset_pos..offset_pos + 4].copy_from_slice(&data_offset.to_be_bytes());
+
+    // 2. 'mdat' box — raw sample bytes concatenated
+    let mdat_size = (8 + total_size) as u32;
+    writer.buf.extend_from_slice(&mdat_size.to_be_bytes());
+    writer.buf.extend_from_slice(b"mdat");
+    for s in samples {
+        writer.buf.extend_from_slice(&s.data);
     }
 
     writer.buf
@@ -1496,6 +1676,87 @@ mod tests {
         // Verify trun flags: version 0, flags 0x000701 (0x00, 0x07, 0x01)
         let trun_idx = find_subsequence(&seg, b"trun").expect("trun box must exist");
         assert_eq!(&seg[trun_idx + 4..trun_idx + 8], &[0x00, 0x00, 0x07, 0x01]);
+    }
+
+    #[test]
+    fn test_av_init_segment_opus_has_two_tracks() {
+        let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x5A, 0x80, 0x80, 0x80, 0x82];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let (w, h) = parse_h264_sps_dimensions(&sps);
+
+        let vcfg = VideoCodecConfig::H264 {
+            sps: sps.clone(),
+            pps: pps.clone(),
+            width: w,
+            height: h,
+        };
+        let acfg = AudioCodecConfig::Opus {
+            channels: 2,
+            sample_rate: 48000,
+        };
+        let init = make_av_init_segment(&vcfg, Some(&acfg));
+
+        // Video + audio sample entries both present.
+        assert!(find_subsequence(&init, b"avc1").is_some(), "avc1 missing");
+        assert!(find_subsequence(&init, b"Opus").is_some(), "Opus sample entry missing");
+        assert!(find_subsequence(&init, b"dOps").is_some(), "dOps missing");
+        assert!(find_subsequence(&init, b"soun").is_some(), "soun handler missing");
+        // Two trex entries (one per track).
+        let trex_count = init.windows(4).filter(|w| *w == b"trex").count();
+        assert_eq!(trex_count, 2, "expected 2 trex boxes, got {}", trex_count);
+    }
+
+    #[test]
+    fn test_av_init_segment_aac_remux() {
+        let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x5A, 0x80, 0x80, 0x80, 0x82];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let (w, h) = parse_h264_sps_dimensions(&sps);
+
+        let vcfg = VideoCodecConfig::H264 { sps, pps, width: w, height: h };
+        let acfg = AudioCodecConfig::Aac {
+            channels: 1,
+            sample_rate: 16000,
+            config: vec![0x14, 0x08],
+        };
+        let init = make_av_init_segment(&vcfg, Some(&acfg));
+        assert!(find_subsequence(&init, b"mp4a").is_some(), "mp4a missing");
+        assert!(find_subsequence(&init, b"esds").is_some(), "esds missing");
+        let trex_count = init.windows(4).filter(|w| *w == b"trex").count();
+        assert_eq!(trex_count, 2);
+    }
+
+    #[test]
+    fn test_audio_media_segment_track2() {
+        let samples = vec![
+            AudioSample { duration: 960, data: vec![0xFC, 0x01, 0x02] },
+            AudioSample { duration: 960, data: vec![0xFC, 0x03, 0x04] },
+        ];
+        let seg = make_audio_media_segment(7, 0, 960, &samples);
+        assert!(seg.len() > 50);
+        assert_eq!(&seg[4..8], b"moof");
+        assert!(find_subsequence(&seg, b"mdat").is_some());
+        // tfhd must reference track_id=2.
+        let tfhd_idx = find_subsequence(&seg, b"tfhd").expect("tfhd missing");
+        // tfhd box: [4 size][4 'tfhd'][1 ver][3 flags][4 track_id]
+        let track_id = u32::from_be_bytes([
+            seg[tfhd_idx + 8],
+            seg[tfhd_idx + 9],
+            seg[tfhd_idx + 10],
+            seg[tfhd_idx + 11],
+        ]);
+        assert_eq!(track_id, 2, "audio fragment must target track_id=2");
+        // trun flags 0x000305.
+        let trun_idx = find_subsequence(&seg, b"trun").expect("trun missing");
+        assert_eq!(&seg[trun_idx + 4..trun_idx + 8], &[0x00, 0x00, 0x03, 0x05]);
+        // data_offset patched to point at mdat payload.
+        // trun payload starts at name+8; data_offset is payload[4..8].
+        let data_offset = i32::from_be_bytes([
+            seg[trun_idx + 12],
+            seg[trun_idx + 13],
+            seg[trun_idx + 14],
+            seg[trun_idx + 15],
+        ]);
+        assert!(data_offset > 0, "data_offset must be patched");
     }
 
     #[test]
