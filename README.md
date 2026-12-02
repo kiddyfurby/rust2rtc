@@ -16,7 +16,7 @@ Drop-in for [Frigate](https://frigate.video/) &nbsp;·&nbsp; Built for [ESPHome 
 
 ---
 
-`rust2rtc` is a high-performance media gateway that speaks the **go2rtc** protocol and adds a **full-duplex SIP bridge**. Point it at your RTSP cameras and you get WebRTC, MSE, RTSP, snapshots, and dialable SIP intercom extensions — all from a single, statically linked binary.
+`rust2rtc` is a high-performance media gateway that speaks the **go2rtc** protocol and adds a **full-duplex SIP intercom bridge**. Point it at your RTSP or Reolink Baichuan (`baichuan://`) cameras and you get WebRTC, MSE, RTSP, snapshots, in-process MP4 recording, and dialable/conference SIP intercom extensions — all from a single, statically linked binary.
 
 Already running **Frigate**? Drop `rust2rtc` in as its `go2rtc` binary and keep the rest of your setup unchanged.
 
@@ -25,28 +25,29 @@ Already running **Frigate**? Drop `rust2rtc` in as its `go2rtc` binary and keep 
 | Capability | What you get |
 | :--- | :--- |
 | **Drop-in `go2rtc`** | Same REST, WebSocket, and RTSP APIs. Works with Frigate, Advanced Camera Card, Home Assistant, and `video-rtc.js`. |
-| **SIP intercom bridge** | Turn ordinary RTSP cameras into SIP extensions with live video and two-way audio — including [ESPHome Intercom](https://github.com/n-IA-hane/esphome-intercom) panels and VoIP phones. |
+| **SIP intercom bridge** | Turn ordinary RTSP cameras into SIP extensions with live video fan-out, two-way audio takeover, and doorbell conference calling — including [ESPHome Intercom](https://github.com/n-IA-hane/esphome-intercom) panels and VoIP phones. |
 | **Performance-optimized** | Pure Rust, zero GC, zero-FFmpeg ingestion/transcoding/recording. Single-digit MB RSS and near-zero idle CPU. |
 
 ## How it fits together
 
 ```text
-                 ┌─► WebRTC (WHEP + WS) ─► browsers / Frigate / Home Assistant
-                 ├─► MSE / fMP4
-RTSP cameras ──► rust2rtc ─► RTSP relay (:8554)
- (H.264/H.265)   ├─► SIP (H.264 + RFC 2435 JPEG, G.711/L16) ─► ESPHome Intercom / VoIP phones
-                 └─► In-process MP4 recording ─► Frigate cache
+                       ┌─► WebRTC (WHEP + WS) ─► browsers / Frigate / Home Assistant
+                       ├─► MSE / fMP4 (video + audio)
+RTSP / Baichuan ─────► rust2rtc ─► RTSP relay (:8554)
+ (H.264/H.265 +        ├─► SIP intercom & doorbell conference (H.264 / RFC 2435 JPEG, G.711 / L16) ─► ESPHome Intercom / VoIP phones
+  AAC/G.711)           └─► In-process MP4 recording (video + audio) ─► Frigate cache
 ```
 
 ## Feature highlights
 
-- **In-process RTSP client** — no `ffmpeg -c copy` ingestion; native Digest/Basic auth, TCP interleaved transport, H.264 & H.265.
-- **WebRTC** — WHEP (`/api/webrtc`), go2rtc WebSocket signaling (`/api/ws?src=`), and MSE/fMP4 for instant preview.
-- **Two-way audio** — pure-Rust AAC/G.711 → Opus transcoding with camera-clock lip-sync and shared broadcast tracks.
-- **SIP gateway** — auto-registration, parallel forking, H.264 and RFC 2435 JPEG video, PCMA/PCMU/L16 audio.
-- **Zero-FFmpeg recording** — in-process MP4 segments for Frigate's cache via a tiny `ffmpeg` shim.
+- **In-process RTSP & Reolink Baichuan clients** — no `ffmpeg -c copy` ingestion; native RTSP Digest/Basic auth & TCP interleaved transport alongside native `baichuan://` TCP 9000 H.264/H.265 video + AAC audio ingest.
+- **WebRTC & MSE with audio** — WHEP (`/api/webrtc`), go2rtc WebSocket signaling (`/api/ws?src=`), and MSE/fMP4 live streams with native AAC remux or tuned G.711 → Opus audio.
+- **Two-way audio** — pure-Rust AAC/G.711 → Opus and AAC/G.711 → `L16/16000/1` transcoding with camera-clock lip-sync and shared broadcast tracks.
+- **SIP intercom & multi-panel conference** — auto-registration, multi-panel video fan-out with exclusive talk takeover (re-INVITE or active-audio mic arbitration), outbound doorbell conference calling with muted auto-answer preview (`Call-Info: answer-after=0`) and configurable timeout, per-target routed local IP, H.264 and RFC 2435 JPEG video, and PCMA/PCMU/L16 audio.
+- **Doorbell button triggers & benchmarking** — native Reolink Baichuan TCP 9000 push events alongside Home Assistant `binary_sensor.*_visitor` WebSocket triggers, with cooldown deduplication and trigger-latency benchmarking (`/api/doorbell/benchmark`, `/api/doorbell/ring`).
+- **Zero-FFmpeg recording** — in-process MP4 video + audio (AAC/Opus) segments for Frigate's cache via a tiny `ffmpeg` shim.
 - **Snapshots & MJPEG** — `/api/frame.jpeg` and `/api/stream.mjpeg` with shared transcoder deduplication.
-- **REST API** — `GET / PUT / POST / DELETE /api/streams`, plus a built-in dashboard on `:1984`.
+- **REST API** — `/api/streams`, SIP controls (`/api/sip/accounts`, `/api/sip/call`, `/api/sip/takeover`, `/api/sip/hangup`), doorbell controls (`/api/doorbell/ring`, `/api/doorbell/benchmark`), and a built-in dashboard on `:1984`.
 
 ## Performance
 
@@ -137,7 +138,26 @@ sip:
   auto_password: "YourSecurePasswordHere"
 ```
 
-Dial extension `101` from a phone or intercom panel to see and talk to that camera.
+Dial extension `101` from a phone or intercom panel to see and talk to that camera. Multiple panels can watch live video simultaneously via fan-out; whichever panel unmutes claims exclusive ownership of the camera's two-way talk backchannel.
+
+### Doorbell conference calling
+
+Pressing a wired/Reolink doorbell can automatically ring multiple SIP panels into a muted auto-answer video preview conference using native Baichuan TCP 9000 push events and/or a Home Assistant `binary_sensor.*_visitor` entity:
+
+```yaml
+doorbells:
+  doorbell:
+    entity: "binary_sensor.doorbell_visitor"
+    baichuan: "baichuan://admin:YourPasswordHere@198.51.100.50:9000"
+    sip_targets:
+      - "sip:living-room-display@198.51.100.42:5060"
+      - "sip:dining-room-panel@198.51.100.36:5060"
+    conference: true
+    preview_timeout_secs: 30
+    cooldown_seconds: 15
+```
+
+Answering panels start muted in live video preview (`Call-Info: answer-after=0`) and hang up automatically after `preview_timeout_secs` if nobody unmutes; unmuting claims exclusive two-way talk while leaving the call active. When both `baichuan` and `entity` are configured, `rust2rtc` deduplicates triggers across `cooldown_seconds` and records which source arrived first (`GET /api/doorbell/benchmark`, `POST /api/doorbell/ring`).
 
 ## Configuration
 
@@ -156,11 +176,13 @@ See [`rust2rtc.sample.yaml`](rust2rtc.sample.yaml) for every option — streams,
 | go2rtc REST streams API | ✅ GET / PUT / POST / DELETE |
 | go2rtc WebSocket signaling (`/api/ws`) | ✅ |
 | WebRTC WHEP (`/api/webrtc`) | ✅ H.264 & H.265 |
-| MSE / fMP4 | ✅ |
+| MSE / fMP4 | ✅ video + audio (AAC / Opus) |
 | RTSP server & client (TCP) | ✅ |
-| SIP audio/video (G.711, L16, H.264, RFC 2435 JPEG) | ✅ |
+| Reolink Baichuan (`baichuan://`, TCP 9000) | ✅ H.264, H.265, AAC & doorbell push |
+| SIP intercom & multi-panel conference (G.711, L16, H.264, RFC 2435 JPEG) | ✅ |
+| Doorbell triggers (Baichuan push & HA WebSocket) | ✅ conference auto-answer & latency benchmark |
 | JPEG snapshots & MJPEG | ✅ |
-| Frigate in-process recording | ✅ via ffmpeg shim |
+| Frigate in-process recording | ✅ via ffmpeg shim (video + audio) |
 | RTSP UDP / multicast | 🚧 planned |
 | HomeKit | 🚧 planned |
 
