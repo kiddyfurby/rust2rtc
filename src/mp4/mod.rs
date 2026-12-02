@@ -321,17 +321,18 @@ pub fn write_audio_stsd(writer: &mut BoxWriter, codec: &AudioCodecConfig) {
             writer.put_u32(0); // pre_defined + reserved
             writer.put_u32(*sample_rate << 16);
 
-            // 'dOps' (full box): version/flags + pre_skip(2) + input_sample_rate(4)
-            // + output_gain(2) + channel_mapping_family(1) + stream_count(1) +
-            // coupled_count(1) + channel_mapping[N]
-            let dops_pos = writer.start_full_box(b"dOps", 0, 0);
+            // 'dOps' (RFC 7845 §5.1 — a plain box, NOT a full box):
+            // version(1) + OutputChannelCount(1) + PreSkip(2) +
+            // InputSampleRate(4, LE) + OutputGain(2) + ChannelMappingFamily(1).
+            // For family 0 the StreamCount/CoupledCount/ChannelMapping fields
+            // are absent (implicit mono/stereo).
+            let dops_pos = writer.start_box(b"dOps");
+            writer.put_u8(0); // version
+            writer.put_u8(*channels as u8); // OutputChannelCount
             writer.put_u16(312); // pre_skip: 6.5 ms @ 48 kHz
-            writer.put_u32(*sample_rate);
+            writer.put_u32(*sample_rate); // InputSampleRate
             writer.put_u16(0); // output gain
             writer.put_u8(0); // channel_mapping_family = 0 (mono/stereo)
-            writer.put_u8(0); // stream_count - 1
-            writer.put_u8((*channels > 1) as u8); // coupled_count - 1
-            // channel_mapping: for family 0 with <=2 channels, omitted (defined implicitly)
             writer.end_box(dops_pos);
             writer.end_box(opus_pos);
         }
@@ -1704,6 +1705,33 @@ mod tests {
         // Two trex entries (one per track).
         let trex_count = init.windows(4).filter(|w| *w == b"trex").count();
         assert_eq!(trex_count, 2, "expected 2 trex boxes, got {}", trex_count);
+    }
+
+    #[test]
+    fn test_dops_channel_count_matches_config() {
+        let sps = vec![0x67, 0x64, 0x00, 0x28, 0xAC, 0xD9, 0x40, 0x78, 0x02, 0x27, 0xE5, 0xC0, 0x5A, 0x80, 0x80, 0x80, 0x82];
+        let pps = vec![0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
+        let (w, h) = parse_h264_sps_dimensions(&sps);
+        let vcfg = VideoCodecConfig::H264 { sps, pps, width: w, height: h };
+
+        // RFC 7845 dOps: [4 size][4 'dOps'][1 version][1 OutputChannelCount]
+        // [2 PreSkip][4 InputSampleRate(LE)][2 OutputGain][1 family]...
+        for ch in [1u16, 2u16] {
+            let acfg = AudioCodecConfig::Opus { channels: ch, sample_rate: 48000 };
+            let init = make_av_init_segment(&vcfg, Some(&acfg));
+            let dops = find_subsequence(&init, b"dOps").expect("dOps missing");
+            assert_eq!(init[dops + 4], 0, "dOps version must be 0");
+            assert_eq!(init[dops + 5], ch as u8, "dOps OutputChannelCount must match config");
+            let rate = u32::from_be_bytes([
+                init[dops + 8],
+                init[dops + 9],
+                init[dops + 10],
+                init[dops + 11],
+            ]);
+            assert_eq!(rate, 48000, "dOps InputSampleRate");
+            // channel_mapping_family must be 0 for mono/stereo.
+            assert_eq!(init[dops + 12 + 2], 0, "channel_mapping_family");
+        }
     }
 
     #[test]

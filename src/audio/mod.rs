@@ -3,7 +3,7 @@
 use crate::core::{Codec, RtpPacket};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
-use opus_pure::{Application, OpusEncoder};
+use opus_pure::{Application, Bandwidth, OpusEncoder, Signal};
 use symphonia_codec_aac::AacDecoder;
 use symphonia_core::audio::{Audio, GenericAudioBufferRef};
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
@@ -72,7 +72,28 @@ impl AudioTranscoder {
         };
         let mut opus_encoder = OpusEncoder::new(enc_rate as i32, enc_channels, Application::Voip)
             .map_err(|e| anyhow::anyhow!("Failed to initialize pure-Rust Opus encoder: {:?}", e))?;
-        opus_encoder.bitrate_bps = if enc_channels == 1 { 32000 } else { 48000 };
+        // --- G.711 / narrowband-voice tuning -----------------------------------
+        // The Dahua/PCMA cams are 8 kHz mono speech. At that rate Opus codes
+        // SILK narrowband regardless, so we spend the bits where they matter and
+        // skip the work that cannot change the result:
+        //   * 24 kb/s mono is transparent for narrowband speech (was 32) — 25%
+        //     less bandwidth per camera on the wire and in the MP4.
+        //   * complexity 5 (was 9): real-time surveillance audio does not need
+        //     the top complexity; the content analysis it would enable only runs
+        //     at >=16 kHz anyway, so at 8 kHz this is a pure CPU win.
+        //   * signal_type = Voice pins the SILK-biased mode so the speech/music
+        //     decision is never wrong on a noisy camera.
+        //   * max_bandwidth = Narrowband stops the encoder reaching for spectrum
+        //     an 8 kHz source cannot carry.
+        //   * lsb_depth = 16 matches the i16 PCM that G.711 expands to, so the
+        //     analysis noise floor (when it does run, e.g. 16 kHz AAC) is right.
+        opus_encoder.bitrate_bps = if enc_channels == 1 { 24000 } else { 48000 };
+        opus_encoder.complexity = 5;
+        opus_encoder.lsb_depth = 16;
+        if name_upper.contains("PCMU") || name_upper.contains("PCMA") {
+            opus_encoder.signal_type = Some(Signal::Voice);
+            opus_encoder.max_bandwidth = Bandwidth::Narrowband;
+        }
 
         let out_ssrc = rand::random_u32();
 
@@ -793,6 +814,36 @@ mod tests {
         let mut dec = OpusToG711Decoder::new().expect("decoder init");
         let g711 = dec.decode_to_g711(opus_pkts[0].payload(), true).expect("decode");
         assert_eq!(g711.len(), 160); // 20ms at 8kHz is 160 samples
+    }
+
+    #[test]
+    fn test_g711_opus_tuning_and_roundtrip() {
+        // The G.711 -> Opus path is tuned for 8 kHz mono speech: 24 kb/s,
+        // complexity 5, voice-pinned SILK, narrowband cap.
+        for codec in [Codec::new_pcma(), Codec::new_pcmu()] {
+            let mut t = AudioTranscoder::new(&codec).expect("transcoder init");
+            assert_eq!(t.enc_rate, 8000);
+            assert_eq!(t.enc_channels, 1);
+            assert_eq!(t.opus_encoder.bitrate_bps, 24000);
+            assert_eq!(t.opus_encoder.complexity, 5);
+            assert_eq!(t.opus_encoder.signal_type, Some(Signal::Voice));
+            assert_eq!(t.opus_encoder.max_bandwidth, Bandwidth::Narrowband);
+
+            // 200 ms of G.711 -> ten 20 ms Opus packets, each decoding back to
+            // exactly 160 samples (8 kHz), proving the tuned stream is valid.
+            let mut dec = OpusToG711Decoder::new().expect("decoder init");
+            let mut total = 0usize;
+            for seq in 0..10u16 {
+                let payload = vec![(seq as u8).wrapping_mul(7); 160];
+                let rtp = RtpPacket::create(8, seq, seq as u32 * 160, 1234, false, &payload);
+                let opus = t.process_packet(&rtp);
+                assert_eq!(opus.len(), 1, "one 20ms Opus packet per 20ms input");
+                let g711 = dec.decode_to_g711(opus[0].payload(), true).expect("decode");
+                assert_eq!(g711.len(), 160);
+                total += g711.len();
+            }
+            assert_eq!(total, 1600);
+        }
     }
 
     #[test]

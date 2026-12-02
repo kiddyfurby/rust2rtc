@@ -551,7 +551,7 @@ impl AudioCaptureBuf {
             })
         } else {
             Some(AudioCodecConfig::Opus {
-                channels: 2,
+                channels: codec.channels.map(|c| c.clamp(1, 2) as u16).unwrap_or(1),
                 sample_rate: 48000,
             })
         };

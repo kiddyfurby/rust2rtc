@@ -700,7 +700,7 @@ impl Stream {
                     }
                 }
                 MseAudioMode::OpusTranscode => crate::mp4::AudioCodecConfig::Opus {
-                    channels: 2,
+                    channels: atrack.codec.channels.map(|c| c.clamp(1, 2) as u16).unwrap_or(1),
                     sample_rate: 48000,
                 },
             };
