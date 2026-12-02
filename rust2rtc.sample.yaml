@@ -138,11 +138,15 @@ sip:
 # ------------------------------------------------------------------------------
 # 8. Doorbells & Call Automation (Optional)
 # ------------------------------------------------------------------------------
-# Listen to Home Assistant doorbell button events and trigger SIP calls to phones
+# Listen for doorbell button presses (Home Assistant entity and/or native Reolink
+# Baichuan TCP 9000 push) and initiate a SIP video conference call to intercom panels.
 doorbells:
-  front_door:
-    entity: "binary_sensor.front_doorbell_visitor" # Home Assistant binary sensor
+  doorbell:
+    entity: "binary_sensor.doorbell_visitor"                 # Home Assistant binary sensor (optional if baichuan set)
+    baichuan: "baichuan://admin:password@192.168.1.42:9000"  # Native Reolink push trigger (can run alongside entity to benchmark both)
     sip_targets:
-      - "198.51.100.100:5060" # Indoor SIP intercom tablet
-      - "198.51.100.101:5060" # Wall-mounted VoIP screen
-    cooldown_seconds: 15     # Debounce time between successive presses
+      - "waveshare-panel"     # Panel extension, voip_stack username, SIP URI, or ip:port
+      - "guition-panel"
+    conference: true          # Default: keep all answering panels in muted video preview until unmute takeover
+    preview_timeout_secs: 30  # Default: hang up panels that remain muted after 30s (unmuted call stays alive)
+    cooldown_seconds: 15      # Debounce time between successive presses

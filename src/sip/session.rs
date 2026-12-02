@@ -426,13 +426,19 @@ impl SipCallSession {
                         continue;
                     }
                     if audio_codec_kind == AudioCodecKind::L16_16k {
-                        let l16_bytes = g711_8k_to_l16_16k(payload, track_is_pcma);
-                        let mut q = pcm_queue_prod.lock().await;
-                        if q.len() > 12800 {
-                            let drop_len = q.len() - 6400;
-                            q.drain(..drop_len);
+                        let l16_bytes = if let Some(decoder) = &mut audio_decoder {
+                            decoder.decode_to_l16_16k(payload)
+                        } else {
+                            g711_8k_to_l16_16k(payload, track_is_pcma)
+                        };
+                        if !l16_bytes.is_empty() {
+                            let mut q = pcm_queue_prod.lock().await;
+                            if q.len() > 12800 {
+                                let drop_len = q.len() - 6400;
+                                q.drain(..drop_len);
+                            }
+                            q.extend(l16_bytes);
                         }
-                        q.extend(l16_bytes);
                     } else if let Some(decoder) = &mut audio_decoder {
                         let target_is_pcmu = negotiated_audio_pt == 0;
                         let g711_chunk = decoder.decode_to_g711(payload, target_is_pcmu);

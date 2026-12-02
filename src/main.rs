@@ -4,6 +4,7 @@ mod backchannel;
 mod baichuan;
 mod config;
 mod core;
+mod doorbell;
 mod ffmpeg;
 mod ha;
 mod mp4;
@@ -464,25 +465,43 @@ async fn async_main(config: Config) -> Result<()> {
         }
     }
 
-    // Start Home Assistant Doorbell event subscriber if doorbells are configured
+    // Create shared doorbell coordinator (correlates HA binary_sensor & native Baichuan triggers)
+    let doorbell_coordinator = Arc::new(doorbell::DoorbellCoordinator::new(
+        Arc::clone(&sip_manager),
+        config.doorbells.clone(),
+    ));
+
     if !config.doorbells.is_empty() {
-        if let (Some(ha_url), Some(ha_token)) = (config.ha_url(), config.ha_token()) {
-            info!(
-                count = config.doorbells.len(),
-                ha_url = %ha_url,
-                "Starting Home Assistant doorbell subscriber for parallel intercom calling"
-            );
-            ha::start_doorbell_subscriber(
-                ha_url,
-                ha_token,
-                config.doorbells.clone(),
-                Arc::clone(&sip_manager),
-            );
-        } else {
-            error!(
-                "Doorbells are configured but Home Assistant ha_url and/or ha_token are missing; \
-                 please specify ha_url and ha_token under sip: or ha: in configuration"
-            );
+        let has_ha_entities = config.doorbells.values().any(|c| !c.entity.trim().is_empty());
+        if has_ha_entities {
+            if let (Some(ha_url), Some(ha_token)) = (config.ha_url(), config.ha_token()) {
+                info!(
+                    count = config.doorbells.len(),
+                    ha_url = %ha_url,
+                    "Starting Home Assistant doorbell subscriber for intercom conference calling"
+                );
+                ha::start_doorbell_subscriber(
+                    ha_url,
+                    ha_token,
+                    config.doorbells.clone(),
+                    Arc::clone(&doorbell_coordinator),
+                );
+            } else {
+                tracing::warn!(
+                    "Doorbell HA entities are configured but ha_url and/or ha_token are missing"
+                );
+            }
+        }
+
+        for (stream_name, cfg) in &config.doorbells {
+            if let Some(ref bc_url) = cfg.baichuan {
+                baichuan::start_doorbell_listener(
+                    stream_name.clone(),
+                    bc_url.clone(),
+                    cfg.clone(),
+                    Arc::clone(&doorbell_coordinator),
+                );
+            }
         }
     }
 
@@ -499,6 +518,7 @@ async fn async_main(config: Config) -> Result<()> {
         ffmpeg: Arc::clone(&ffmpeg_manager),
         webrtc: Arc::clone(&webrtc_manager),
         sip: Arc::clone(&sip_manager),
+        doorbell: Arc::clone(&doorbell_coordinator),
         record: record_manager,
         rtsp_port,
         api_listen: api_listen.clone(),

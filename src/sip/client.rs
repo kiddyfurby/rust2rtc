@@ -339,9 +339,10 @@ impl SipCameraAccount {
         let mut bye = SipMessage::new_request(SipMethod::Bye, &dialog.request_uri);
         let branch = format!("z9hG4bK-{}", uuid::Uuid::new_v4());
         let local_port = self.socket.local_addr()?.port();
+        let local_ip = Self::local_ip_for_target(dialog.peer_addr, &self.config.local_ip);
         bye.set_header(
             "Via",
-            &format!("SIP/2.0/UDP {}:{};branch={};rport", self.config.local_ip, local_port, branch),
+            &format!("SIP/2.0/UDP {}:{};branch={};rport", local_ip, local_port, branch),
         );
         let from_header = format!(r#""{}" <{}>;tag={}"#, self.config.display_name, dialog.local_uri, dialog.local_tag);
         bye.set_header("From", &from_header);
@@ -1152,6 +1153,632 @@ impl SipCameraAccount {
         self.originate_parallel_call(&[target_extension.to_string()]).await
     }
 
+    /// Build an `Authorization` / `Proxy-Authorization` header for a 401/407 INVITE challenge.
+    fn build_invite_auth_header(&self, challenge_resp: &SipMessage, to_uri: &str) -> Option<(&'static str, String)> {
+        let auth_hdr = challenge_resp
+            .get_header("www-authenticate")
+            .or_else(|| challenge_resp.get_header("proxy-authenticate"))?;
+
+        let realm = extract_param(auth_hdr, "realm").unwrap_or_else(|| self.config.domain.clone());
+        let nonce = extract_param(auth_hdr, "nonce")?;
+        let qop = extract_param(auth_hdr, "qop");
+        let opaque = extract_param(auth_hdr, "opaque");
+        let algorithm = extract_param(auth_hdr, "algorithm");
+        let username = if !self.config.auth_user.is_empty() {
+            &self.config.auth_user
+        } else {
+            &self.config.extension
+        };
+
+        let mut val = if qop.as_deref().is_some_and(|q| q.contains("auth")) {
+            let nc = "00000001";
+            let cnonce = uuid::Uuid::new_v4().to_string()[..8].to_string();
+            let digest_resp = compute_digest_response_qop(
+                username,
+                &realm,
+                &self.config.password,
+                "INVITE",
+                to_uri,
+                &nonce,
+                "auth",
+                nc,
+                &cnonce,
+            );
+            format!(
+                r#"Digest username="{}", realm="{}", nonce="{}", uri="{}", response="{}", qop=auth, nc={}, cnonce="{}""#,
+                username, realm, nonce, to_uri, digest_resp, nc, cnonce
+            )
+        } else {
+            let digest_resp = compute_digest_response(
+                username,
+                &realm,
+                &self.config.password,
+                "INVITE",
+                to_uri,
+                &nonce,
+            );
+            format!(
+                r#"Digest username="{}", realm="{}", nonce="{}", uri="{}", response="{}""#,
+                username, realm, nonce, to_uri, digest_resp
+            )
+        };
+
+        if let Some(op) = opaque {
+            val.push_str(&format!(r#", opaque="{}""#, op));
+        }
+        if let Some(alg) = algorithm {
+            val.push_str(&format!(r#", algorithm={}"#, alg));
+        }
+
+        let hdr_name = if challenge_resp.status_code == Some(407) {
+            "Proxy-Authorization"
+        } else {
+            "Authorization"
+        };
+        Some((hdr_name, val))
+    }
+
+    async fn resolve_sip_target(&self, target: &str, server_default: SocketAddr) -> (String, String, SocketAddr) {
+        let target_trimmed = target.trim();
+        if let Some(clean) = target_trimmed.strip_prefix("sip:").or_else(|| target_trimmed.contains('@').then_some(target_trimmed))
+            && let Some((u, host_part)) = clean.split_once('@')
+        {
+            let addr = match tokio::net::lookup_host(host_part).await {
+                Ok(mut addrs) => addrs.next().unwrap_or(server_default),
+                Err(_) => server_default,
+            };
+            return (u.to_string(), host_part.to_string(), addr);
+        }
+        if target_trimmed.contains(':') {
+            let addr = match tokio::net::lookup_host(target_trimmed).await {
+                Ok(mut addrs) => addrs.next().unwrap_or(server_default),
+                Err(_) => server_default,
+            };
+            return ("intercom".to_string(), target_trimmed.to_string(), addr);
+        }
+        (target_trimmed.to_string(), self.config.domain.clone(), server_default)
+    }
+
+    fn local_ip_for_target(target: SocketAddr, fallback: &str) -> String {
+        let bind_addr = if target.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        if let Ok(sock) = std::net::UdpSocket::bind(bind_addr) {
+            if sock.connect(target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    let ip = local.ip().to_string();
+                    if ip != "0.0.0.0" && ip != "::" {
+                        return ip;
+                    }
+                }
+            }
+        }
+        fallback.to_string()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_outbound_invite(
+        &self,
+        to_uri: &str,
+        from_uri: &str,
+        local_ip: &str,
+        local_tag: &str,
+        local_sip_port: u16,
+        branch: &str,
+        call_id: &str,
+        seq: u32,
+        offer_sdp: &str,
+        extra_auth: Option<(&str, &str)>,
+        conference_auto_answer: bool,
+    ) -> SipMessage {
+        let contact_user = if !self.config.auth_user.is_empty() {
+            &self.config.auth_user
+        } else {
+            &self.config.extension
+        };
+        let contact = format!("sip:{}@{}:{}", contact_user, local_ip, local_sip_port);
+
+        let mut invite = SipMessage::new_request(SipMethod::Invite, to_uri);
+        invite.set_header(
+            "Via",
+            &format!("SIP/2.0/UDP {}:{};branch={};rport", local_ip, local_sip_port, branch),
+        );
+        invite.set_header(
+            "From",
+            &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, from_uri, local_tag),
+        );
+        invite.set_header("To", &format!("<{}>", to_uri));
+        invite.set_header("Call-ID", call_id);
+        invite.set_header("CSeq", &format!("{} INVITE", seq));
+        invite.set_header("Contact", &format!("<{}>", contact));
+        if conference_auto_answer {
+            invite.set_header("Call-Info", &format!("<sip:{}>;answer-after=0", self.config.domain));
+            invite.set_header("Alert-Info", "<http://127.0.0.1>;info=alert-autoanswer");
+            invite.set_header("X-Doorbell-Preview", "true");
+        }
+        if let Some((hdr, val)) = extra_auth {
+            invite.set_header(hdr, val);
+        }
+        invite.set_header("Content-Type", "application/sdp");
+        invite.set_header("Content-Length", &offer_sdp.len().to_string());
+        invite.set_header("Max-Forwards", "70");
+        invite.set_header("User-Agent", "rust2rtc");
+        invite.body = offer_sdp.to_string();
+        invite
+    }
+
+    /// Place an outbound doorbell video conference call to all target intercom panels.
+    /// Each target gets its own RTP sockets, keeps its session alive on answer (no CANCEL
+    /// of sibling panels), starts muted with `talk_owner = None`, and hangs up panels that
+    /// remain muted past `preview_timeout_secs` (unless 0).
+    pub async fn originate_conference_call(
+        self: &Arc<Self>,
+        targets: &[String],
+        preview_timeout_secs: u64,
+    ) -> Result<()> {
+        if targets.is_empty() {
+            bail!("No targets provided for outbound conference call");
+        }
+
+        if let Some(ref owner) = self.talk_arbiter.current_owner() {
+            info!(
+                stream = %self.config.stream_name,
+                owner = %owner,
+                "Doorbell talk already active; ignoring conference ring trigger"
+            );
+            return Ok(());
+        }
+
+        let current_active = self.active_calls.lock().await.len();
+        if current_active >= MAX_CONCURRENT_SIP_CALLS {
+            info!(
+                stream = %self.config.stream_name,
+                active = current_active,
+                "Concurrent SIP call limit already reached; ignoring conference ring trigger"
+            );
+            return Ok(());
+        }
+
+        let server_default: SocketAddr = tokio::net::lookup_host(&self.config.server)
+            .await?
+            .next()
+            .context("Failed to resolve SIP server address")?;
+        let local_sip_port = self.socket.local_addr()?.port();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum LegState {
+            Ringing,
+            Answered,
+            Failed,
+        }
+
+        struct ConfLeg {
+            target_addr: SocketAddr,
+            local_ip: String,
+            call_id: String,
+            to_uri: String,
+            from_uri: String,
+            local_tag: String,
+            branch: String,
+            seq: u32,
+            offer_sdp: String,
+            audio_sock: Option<Arc<UdpSocket>>,
+            video_sock: Option<Arc<UdpSocket>>,
+            auth_retried: bool,
+            state: LegState,
+        }
+
+        let mut legs = Vec::new();
+        let (unified_tx, mut unified_rx) = mpsc::channel::<(usize, SipMessage)>(64);
+        let available_slots = MAX_CONCURRENT_SIP_CALLS.saturating_sub(current_active);
+
+        for target in targets.iter().take(available_slots) {
+            let target_trimmed = target.trim();
+            if target_trimmed.is_empty() {
+                continue;
+            }
+            let (target_user, target_domain, target_addr) =
+                self.resolve_sip_target(target_trimmed, server_default).await;
+            let leg_local_ip = Self::local_ip_for_target(target_addr, &self.config.local_ip);
+
+            let audio_sock = Arc::new(
+                UdpSocket::bind("0.0.0.0:0")
+                    .await
+                    .context("Failed to bind audio RTP socket for doorbell conference leg")?,
+            );
+            let video_sock = Arc::new(
+                UdpSocket::bind("0.0.0.0:0")
+                    .await
+                    .context("Failed to bind video RTP socket for doorbell conference leg")?,
+            );
+            let local_audio_port = audio_sock.local_addr()?.port();
+            let local_video_port = video_sock.local_addr()?.port();
+
+            let sess_id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let offer_sdp = format!(
+                "v=0\r\n\
+                 o=- {sess_id} 1 IN IP4 {local_ip}\r\n\
+                 s=rust2rtc\r\n\
+                 c=IN IP4 {local_ip}\r\n\
+                 t=0 0\r\n\
+                 m=audio {local_audio_port} RTP/AVP 96 8 0 101\r\n\
+                 a=rtpmap:96 L16/16000/1\r\n\
+                 a=rtpmap:8 PCMA/8000\r\n\
+                 a=rtpmap:0 PCMU/8000\r\n\
+                 a=rtpmap:101 telephone-event/8000\r\n\
+                 a=ptime:10\r\n\
+                 a=sendrecv\r\n\
+                 m=video {local_video_port} RTP/AVP 26\r\n\
+                 a=rtpmap:26 JPEG/90000\r\n\
+                 a=sendonly\r\n",
+                sess_id = sess_id,
+                local_ip = leg_local_ip,
+                local_audio_port = local_audio_port,
+                local_video_port = local_video_port,
+            );
+
+            let idx = legs.len();
+            let call_id = format!("conf-{}@{}", uuid::Uuid::new_v4(), leg_local_ip);
+            let local_tag = uuid::Uuid::new_v4().to_string()[..8].to_string();
+            let branch = format!("z9hG4bK-{}", uuid::Uuid::new_v4());
+            let seq = self.cseq.fetch_add(1, Ordering::SeqCst);
+            let from_uri = format!("sip:{}@{}", self.config.extension, self.config.domain);
+            let to_uri = format!("sip:{}@{}", target_user, target_domain);
+
+            let (tx, mut rx) = mpsc::channel(16);
+            self.pending_responses.lock().await.insert(call_id.clone(), tx);
+
+            let u_tx = unified_tx.clone();
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if u_tx.send((idx, msg)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let invite = self.build_outbound_invite(
+                &to_uri,
+                &from_uri,
+                &leg_local_ip,
+                &local_tag,
+                local_sip_port,
+                &branch,
+                &call_id,
+                seq,
+                &offer_sdp,
+                None,
+                true,
+            );
+
+            info!(
+                target = %target_addr,
+                local_ip = %leg_local_ip,
+                to = %to_uri,
+                call_id = %call_id,
+                stream = %self.config.stream_name,
+                "Calling intercom panel via doorbell conference INVITE"
+            );
+
+            if let Err(e) = self.socket.send_to(invite.serialize().as_bytes(), target_addr).await {
+                warn!(target = %target_addr, "Failed to send conference INVITE: {}", e);
+                self.pending_responses.lock().await.remove(&call_id);
+                continue;
+            }
+
+            legs.push(ConfLeg {
+                target_addr,
+                local_ip: leg_local_ip,
+                call_id,
+                to_uri,
+                from_uri,
+                local_tag,
+                branch,
+                seq,
+                offer_sdp,
+                audio_sock: Some(audio_sock),
+                video_sock: Some(video_sock),
+                auth_retried: false,
+                state: LegState::Ringing,
+            });
+        }
+
+        if legs.is_empty() {
+            bail!("Failed to dispatch doorbell conference INVITE to any target");
+        }
+
+        drop(unified_tx);
+
+        let ring_wait_secs = if preview_timeout_secs > 0 {
+            preview_timeout_secs.clamp(10, 25)
+        } else {
+            20
+        };
+        let ring_timeout = tokio::time::sleep(Duration::from_secs(ring_wait_secs));
+        tokio::pin!(ring_timeout);
+
+        while legs.iter().any(|l| l.state == LegState::Ringing) {
+            tokio::select! {
+                _ = &mut ring_timeout => {
+                    info!(stream = %self.config.stream_name, "Doorbell conference ring window finished");
+                    break;
+                }
+                maybe_item = unified_rx.recv() => {
+                    let Some((idx, msg)) = maybe_item else { break };
+                    let Some(code) = msg.status_code else { continue };
+                    let leg = &mut legs[idx];
+                    debug!(target = %leg.target_addr, call_id = %leg.call_id, code = code, "Conference leg SIP response");
+
+                    if (100..200).contains(&code) {
+                        if code == 180 || code == 183 {
+                            info!(target = %leg.target_addr, call_id = %leg.call_id, "Intercom panel ringing (180/183)");
+                        }
+                        continue;
+                    }
+
+                    if (code == 401 || code == 407) && leg.state == LegState::Ringing && !leg.auth_retried {
+                        // ACK challenge response first
+                        let mut ack = SipMessage::new_request(SipMethod::Ack, &leg.to_uri);
+                        ack.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", leg.local_ip, local_sip_port, leg.branch));
+                        ack.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, leg.from_uri, leg.local_tag));
+                        ack.set_header("To", msg.get_header("to").unwrap_or(&leg.to_uri));
+                        ack.set_header("Call-ID", &leg.call_id);
+                        ack.set_header("CSeq", &format!("{} ACK", leg.seq));
+                        ack.set_header("Max-Forwards", "70");
+                        ack.set_header("User-Agent", "rust2rtc");
+                        let _ = self.socket.send_to(ack.serialize().as_bytes(), leg.target_addr).await;
+
+                        if let Some((hdr_name, auth_val)) = self.build_invite_auth_header(&msg, &leg.to_uri) {
+                            leg.seq = self.cseq.fetch_add(1, Ordering::SeqCst);
+                            leg.branch = format!("z9hG4bK-{}", uuid::Uuid::new_v4());
+                            leg.auth_retried = true;
+                            let auth_inv = self.build_outbound_invite(
+                                &leg.to_uri,
+                                &leg.from_uri,
+                                &leg.local_ip,
+                                &leg.local_tag,
+                                local_sip_port,
+                                &leg.branch,
+                                &leg.call_id,
+                                leg.seq,
+                                &leg.offer_sdp,
+                                Some((hdr_name, &auth_val)),
+                                true,
+                            );
+                            if let Err(e) = self.socket.send_to(auth_inv.serialize().as_bytes(), leg.target_addr).await {
+                                warn!(target = %leg.target_addr, "Failed to resend authenticated conference INVITE: {}", e);
+                                leg.state = LegState::Failed;
+                            }
+                        } else {
+                            warn!(target = %leg.target_addr, code = code, "Unable to build digest auth for conference INVITE challenge");
+                            leg.state = LegState::Failed;
+                        }
+                        continue;
+                    }
+
+                    if code == 200 {
+                        let contact_hdr = msg.get_header("contact");
+                        let request_uri = contact_hdr
+                            .map(|c| extract_uri_and_tag(c).0)
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or_else(|| leg.to_uri.clone());
+
+                        let mut ack = SipMessage::new_request(SipMethod::Ack, &request_uri);
+                        let ack_branch = format!("z9hG4bK-{}", uuid::Uuid::new_v4());
+                        ack.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", leg.local_ip, local_sip_port, ack_branch));
+                        ack.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, leg.from_uri, leg.local_tag));
+                        let to_hdr = msg.get_header("to").unwrap_or(&leg.to_uri);
+                        ack.set_header("To", to_hdr);
+                        ack.set_header("Call-ID", &leg.call_id);
+                        ack.set_header("CSeq", &format!("{} ACK", leg.seq));
+                        ack.set_header("Max-Forwards", "70");
+                        ack.set_header("User-Agent", "rust2rtc");
+                        let _ = self.socket.send_to(ack.serialize().as_bytes(), leg.target_addr).await;
+
+                        if leg.state != LegState::Ringing {
+                            continue;
+                        }
+                        leg.state = LegState::Answered;
+
+                        let Some(audio_sock) = leg.audio_sock.take() else { continue };
+                        let video_sock = leg.video_sock.take();
+
+                        let media_info = parse_sdp_media(&msg.body);
+                        let (audio_codec_kind, negotiated_audio_pt) = media_info.preferred_audio_codec();
+                        let peer_ip = leg.target_addr.ip().to_string();
+                        let sdp_ip = media_info.connection_ip.clone().unwrap_or_else(|| peer_ip.clone());
+                        let audio_port = media_info.audio_port.unwrap_or(40000);
+                        let remote_audio_addr = format!("{}:{}", peer_ip, audio_port)
+                            .parse::<SocketAddr>()
+                            .unwrap_or(leg.target_addr);
+                        let alt_audio_addr = if sdp_ip != peer_ip {
+                            format!("{}:{}", sdp_ip, audio_port).parse::<SocketAddr>().ok()
+                        } else {
+                            None
+                        };
+
+                        let negotiated_video = media_info.preferred_video_codec();
+                        let (negotiated_video_codec, negotiated_video_pt) = match negotiated_video {
+                            Some((kind, pt)) => (kind, pt),
+                            None => (VideoCodecKind::Jpeg, 26),
+                        };
+                        let remote_video_addr = media_info.video_port.and_then(|p| {
+                            let ip = if sdp_ip != "0.0.0.0" && !sdp_ip.is_empty() { &sdp_ip } else { &peer_ip };
+                            format!("{}:{}", ip, p).parse::<SocketAddr>().ok()
+                        });
+                        let alt_video_addr = media_info.video_port.and_then(|p| {
+                            if sdp_ip != peer_ip && !peer_ip.is_empty() {
+                                format!("{}:{}", peer_ip, p).parse::<SocketAddr>().ok()
+                            } else {
+                                None
+                            }
+                        });
+
+                        let initial_explicit_muted = matches!(
+                            media_info.audio_direction,
+                            SdpDirection::RecvOnly | SdpDirection::Inactive
+                        );
+
+                        match SipCallSession::start_with_sockets(
+                            leg.call_id.clone(),
+                            leg.to_uri.clone(),
+                            Arc::clone(&self.stream),
+                            Arc::clone(&self.talk_arbiter),
+                            self.rtsp_port,
+                            Arc::clone(&self.ffmpeg),
+                            &leg.local_ip,
+                            audio_sock,
+                            video_sock,
+                            remote_audio_addr,
+                            alt_audio_addr,
+                            audio_codec_kind,
+                            negotiated_audio_pt,
+                            remote_video_addr,
+                            alt_video_addr,
+                            negotiated_video_codec,
+                            negotiated_video_pt,
+                            initial_explicit_muted,
+                        )
+                        .await
+                        {
+                            Ok(mut session) => {
+                                let (remote_uri, remote_tag) = extract_uri_and_tag(to_hdr);
+                                let dialog = SipDialog {
+                                    call_id: leg.call_id.clone(),
+                                    peer_addr: leg.target_addr,
+                                    request_uri,
+                                    local_uri: leg.from_uri.clone(),
+                                    remote_uri,
+                                    local_tag: leg.local_tag.clone(),
+                                    remote_tag,
+                                };
+                                session.set_dialog(dialog);
+                                self.active_calls.lock().await.insert(leg.call_id.clone(), session);
+                                info!(
+                                    target = %leg.target_addr,
+                                    to = %leg.to_uri,
+                                    call_id = %leg.call_id,
+                                    stream = %self.config.stream_name,
+                                    "Panel joined doorbell conference call (muted video preview)"
+                                );
+
+                                // Spawn per-leg preview/max-duration watchdog
+                                let call_account = Arc::clone(self);
+                                let call_id_wd = leg.call_id.clone();
+                                let arbiter_wd = Arc::clone(&self.talk_arbiter);
+                                let max_secs = self
+                                    .config
+                                    .max_call_duration_secs
+                                    .unwrap_or(DEFAULT_MAX_CALL_DURATION_SECS);
+                                tokio::spawn(async move {
+                                    let mut remaining_max = max_secs;
+                                    if preview_timeout_secs > 0 {
+                                        let mut rx = arbiter_wd.subscribe();
+                                        let mut ever_claimed_talk =
+                                            rx.borrow().0.as_deref() == Some(call_id_wd.as_str());
+                                        let deadline =
+                                            tokio::time::Instant::now() + Duration::from_secs(preview_timeout_secs);
+                                        loop {
+                                            if rx.borrow().0.as_deref() == Some(call_id_wd.as_str()) {
+                                                ever_claimed_talk = true;
+                                            }
+                                            let now = tokio::time::Instant::now();
+                                            if now >= deadline {
+                                                break;
+                                            }
+                                            if tokio::time::timeout(deadline - now, rx.changed()).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        if !ever_claimed_talk {
+                                            let removed = {
+                                                let mut active = call_account.active_calls.lock().await;
+                                                active.remove(&call_id_wd)
+                                            };
+                                            if let Some(mut sess) = removed {
+                                                info!(
+                                                    call_id = %call_id_wd,
+                                                    stream = %call_account.config.stream_name,
+                                                    preview_timeout_secs = preview_timeout_secs,
+                                                    "Doorbell preview call timed out without unmute; sending BYE"
+                                                );
+                                                if let Some(ref dialog) = sess.dialog {
+                                                    let _ = call_account.send_bye(dialog).await;
+                                                }
+                                                sess.stop().await;
+                                            }
+                                            return;
+                                        }
+                                        remaining_max = max_secs.saturating_sub(preview_timeout_secs);
+                                    }
+
+                                    tokio::time::sleep(Duration::from_secs(remaining_max)).await;
+                                    let removed = {
+                                        let mut active = call_account.active_calls.lock().await;
+                                        active.remove(&call_id_wd)
+                                    };
+                                    if let Some(mut sess) = removed {
+                                        warn!(
+                                            call_id = %call_id_wd,
+                                            stream = %call_account.config.stream_name,
+                                            max_secs = max_secs,
+                                            "Doorbell conference call reached maximum duration limit; sending BYE"
+                                        );
+                                        if let Some(ref dialog) = sess.dialog {
+                                            let _ = call_account.send_bye(dialog).await;
+                                        }
+                                        sess.stop().await;
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                warn!(target = %leg.target_addr, call_id = %leg.call_id, "Failed to start conference session: {}", e);
+                                leg.state = LegState::Failed;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if code >= 300 && leg.state == LegState::Ringing {
+                        warn!(target = %leg.target_addr, call_id = %leg.call_id, code = code, "Doorbell conference leg rejected/ended");
+                        let mut non2xx_ack = SipMessage::new_request(SipMethod::Ack, &leg.to_uri);
+                        non2xx_ack.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", leg.local_ip, local_sip_port, leg.branch));
+                        non2xx_ack.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, leg.from_uri, leg.local_tag));
+                        non2xx_ack.set_header("To", msg.get_header("to").unwrap_or(&leg.to_uri));
+                        non2xx_ack.set_header("Call-ID", &leg.call_id);
+                        non2xx_ack.set_header("CSeq", &format!("{} ACK", leg.seq));
+                        non2xx_ack.set_header("Max-Forwards", "70");
+                        non2xx_ack.set_header("User-Agent", "rust2rtc");
+                        let _ = self.socket.send_to(non2xx_ack.serialize().as_bytes(), leg.target_addr).await;
+                        leg.state = LegState::Failed;
+                    }
+                }
+            }
+        }
+
+        // Cancel only legs still ringing; keep all answered panels alive
+        for leg in &legs {
+            if leg.state == LegState::Ringing {
+                let mut cancel = SipMessage::new_request(SipMethod::Cancel, &leg.to_uri);
+                cancel.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", leg.local_ip, local_sip_port, leg.branch));
+                cancel.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, leg.from_uri, leg.local_tag));
+                cancel.set_header("To", &format!("<{}>", leg.to_uri));
+                cancel.set_header("Call-ID", &leg.call_id);
+                cancel.set_header("CSeq", &format!("{} CANCEL", leg.seq));
+                cancel.set_header("Max-Forwards", "70");
+                cancel.set_header("User-Agent", "rust2rtc");
+                let _ = self.socket.send_to(cancel.serialize().as_bytes(), leg.target_addr).await;
+            }
+        }
+        let mut pending = self.pending_responses.lock().await;
+        for leg in &legs {
+            pending.remove(&leg.call_id);
+        }
+
+        Ok(())
+    }
+
     /// Place a parallel fork / conference call to multiple intercom targets.
     /// Rings all target screens in parallel with camera video + audio.
     /// The first target to answer wins, and all other ringing targets are cancelled.
@@ -1196,31 +1823,9 @@ impl SipCameraAccount {
             .unwrap_or_default()
             .as_secs();
 
-        let offer_sdp = format!(
-            "v=0\r\n\
-             o=- {sess_id} 1 IN IP4 {local_ip}\r\n\
-             s=rust2rtc\r\n\
-             c=IN IP4 {local_ip}\r\n\
-             t=0 0\r\n\
-             m=audio {local_audio_port} RTP/AVP 96 8 0 101\r\n\
-             a=rtpmap:96 L16/16000/1\r\n\
-             a=rtpmap:8 PCMA/8000\r\n\
-             a=rtpmap:0 PCMU/8000\r\n\
-             a=rtpmap:101 telephone-event/8000\r\n\
-             a=ptime:10\r\n\
-             a=sendrecv\r\n\
-             m=video {local_video_port} RTP/AVP 26 97\r\n\
-             a=rtpmap:26 JPEG/90000\r\n\
-             a=rtpmap:97 H264/90000\r\n\
-             a=sendonly\r\n",
-            sess_id = sess_id,
-            local_ip = self.config.local_ip,
-            local_audio_port = local_audio_port,
-            local_video_port = local_video_port,
-        );
-
         struct DialLeg {
             target_addr: SocketAddr,
+            local_ip: String,
             call_id: String,
             to_uri: String,
             from_uri: String,
@@ -1237,32 +1842,38 @@ impl SipCameraAccount {
                 continue;
             }
 
-            let (target_user, target_domain, target_addr) = if target_trimmed.contains('@') {
-                let clean = target_trimmed.strip_prefix("sip:").unwrap_or(target_trimmed);
-                let (u, host_part) = clean.split_once('@').unwrap();
-                let addr = match tokio::net::lookup_host(host_part).await {
-                    Ok(mut addrs) => addrs.next().unwrap_or(server_default),
-                    Err(_) => server_default,
-                };
-                (u.to_string(), host_part.to_string(), addr)
-            } else if target_trimmed.contains(':') {
-                let addr = match tokio::net::lookup_host(target_trimmed).await {
-                    Ok(mut addrs) => addrs.next().unwrap_or(server_default),
-                    Err(_) => server_default,
-                };
-                ("intercom".to_string(), target_trimmed.to_string(), addr)
-            } else if target_trimmed.chars().all(|c| c.is_ascii_digit()) {
-                (target_trimmed.to_string(), self.config.domain.clone(), server_default)
-            } else {
-                (target_trimmed.to_string(), self.config.domain.clone(), server_default)
-            };
+            let (target_user, target_domain, target_addr) =
+                self.resolve_sip_target(target_trimmed, server_default).await;
+            let leg_local_ip = Self::local_ip_for_target(target_addr, &self.config.local_ip);
 
-            let call_id = format!("call-{}@{}", uuid::Uuid::new_v4(), self.config.local_ip);
+            let offer_sdp = format!(
+                "v=0\r\n\
+                 o=- {sess_id} 1 IN IP4 {local_ip}\r\n\
+                 s=rust2rtc\r\n\
+                 c=IN IP4 {local_ip}\r\n\
+                 t=0 0\r\n\
+                 m=audio {local_audio_port} RTP/AVP 96 8 0 101\r\n\
+                 a=rtpmap:96 L16/16000/1\r\n\
+                 a=rtpmap:8 PCMA/8000\r\n\
+                 a=rtpmap:0 PCMU/8000\r\n\
+                 a=rtpmap:101 telephone-event/8000\r\n\
+                 a=ptime:10\r\n\
+                 a=sendrecv\r\n\
+                 m=video {local_video_port} RTP/AVP 26 97\r\n\
+                 a=rtpmap:26 JPEG/90000\r\n\
+                 a=rtpmap:97 H264/90000\r\n\
+                 a=sendonly\r\n",
+                sess_id = sess_id,
+                local_ip = leg_local_ip,
+                local_audio_port = local_audio_port,
+                local_video_port = local_video_port,
+            );
+
+            let call_id = format!("call-{}@{}", uuid::Uuid::new_v4(), leg_local_ip);
             let branch = format!("z9hG4bK-{}", uuid::Uuid::new_v4());
             let seq = self.cseq.fetch_add(1, Ordering::SeqCst);
             let from_uri = format!("sip:{}@{}", self.config.extension, self.config.domain);
             let to_uri = format!("sip:{}@{}", target_user, target_domain);
-            let contact = format!("sip:{}@{}:{}", self.config.extension, self.config.local_ip, local_sip_port);
 
             let (tx, mut rx) = mpsc::channel(16);
             self.pending_responses.lock().await.insert(call_id.clone(), tx);
@@ -1276,18 +1887,19 @@ impl SipCameraAccount {
                 }
             });
 
-            let mut invite = SipMessage::new_request(SipMethod::Invite, &to_uri);
-            invite.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={};rport", self.config.local_ip, local_sip_port, branch));
-            invite.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, from_uri, self.local_tag));
-            invite.set_header("To", &format!("<{}>", to_uri));
-            invite.set_header("Call-ID", &call_id);
-            invite.set_header("CSeq", &format!("{} INVITE", seq));
-            invite.set_header("Contact", &format!("<{}>", contact));
-            invite.set_header("Content-Type", "application/sdp");
-            invite.set_header("Content-Length", &offer_sdp.len().to_string());
-            invite.set_header("Max-Forwards", "70");
-            invite.set_header("User-Agent", "rust2rtc");
-            invite.body = offer_sdp.clone();
+            let invite = self.build_outbound_invite(
+                &to_uri,
+                &from_uri,
+                &leg_local_ip,
+                &self.local_tag,
+                local_sip_port,
+                &branch,
+                &call_id,
+                seq,
+                &offer_sdp,
+                None,
+                false,
+            );
 
             info!(
                 target = %target_addr,
@@ -1304,6 +1916,7 @@ impl SipCameraAccount {
 
             legs.push(DialLeg {
                 target_addr,
+                local_ip: leg_local_ip,
                 call_id,
                 to_uri,
                 from_uri,
@@ -1344,10 +1957,9 @@ impl SipCameraAccount {
                                     break;
                                 } else if code >= 300 {
                                     warn!(target = %leg.target_addr, code = code, "Intercom leg ended without answering");
-                                    // Send ACK to terminate the non-2xx client transaction on UAS
+                                    // Send ACK to terminate the non-2xx client transaction on UAS (RFC 3261 §17.1.1.3)
                                     let mut non2xx_ack = SipMessage::new_request(SipMethod::Ack, &leg.to_uri);
-                                    let ack_branch = format!("z9hG4bK-{}", uuid::Uuid::new_v4());
-                                    non2xx_ack.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", self.config.local_ip, local_sip_port, ack_branch));
+                                    non2xx_ack.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", leg.local_ip, local_sip_port, leg.branch));
                                     non2xx_ack.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, leg.from_uri, self.local_tag));
                                     let to_hdr = msg.get_header("to").unwrap_or(&leg.to_uri);
                                     non2xx_ack.set_header("To", to_hdr);
@@ -1373,7 +1985,7 @@ impl SipCameraAccount {
             // 1. Send ACK to winning target
             let mut ack = SipMessage::new_request(SipMethod::Ack, &winning_leg.to_uri);
             let ack_branch = format!("z9hG4bK-{}", uuid::Uuid::new_v4());
-            ack.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", self.config.local_ip, local_sip_port, ack_branch));
+            ack.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", winning_leg.local_ip, local_sip_port, ack_branch));
             ack.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, winning_leg.from_uri, self.local_tag));
             let to_hdr = resp.get_header("to").unwrap_or(&winning_leg.to_uri);
             ack.set_header("To", to_hdr);
@@ -1422,7 +2034,7 @@ impl SipCameraAccount {
                 Arc::clone(&self.talk_arbiter),
                 self.rtsp_port,
                 Arc::clone(&self.ffmpeg),
-                &self.config.local_ip,
+                &winning_leg.local_ip,
                 audio_sock,
                 Some(video_sock),
                 remote_audio_addr,
@@ -1490,7 +2102,7 @@ impl SipCameraAccount {
             for (k, other_leg) in legs.iter().enumerate() {
                 if k != w_idx {
                     let mut cancel = SipMessage::new_request(SipMethod::Cancel, &other_leg.to_uri);
-                    cancel.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", self.config.local_ip, local_sip_port, other_leg.branch));
+                    cancel.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", other_leg.local_ip, local_sip_port, other_leg.branch));
                     cancel.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, other_leg.from_uri, self.local_tag));
                     cancel.set_header("To", &format!("<{}>", other_leg.to_uri));
                     cancel.set_header("Call-ID", &other_leg.call_id);
@@ -1512,7 +2124,7 @@ impl SipCameraAccount {
             // Cancel any remaining legs
             for leg in &legs {
                 let mut cancel = SipMessage::new_request(SipMethod::Cancel, &leg.to_uri);
-                cancel.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", self.config.local_ip, local_sip_port, leg.branch));
+                cancel.set_header("Via", &format!("SIP/2.0/UDP {}:{};branch={}", leg.local_ip, local_sip_port, leg.branch));
                 cancel.set_header("From", &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, leg.from_uri, self.local_tag));
                 cancel.set_header("To", &format!("<{}>", leg.to_uri));
                 cancel.set_header("Call-ID", &leg.call_id);
@@ -1742,5 +2354,150 @@ mod tests {
         let status = account.status().await;
         assert_eq!(status.active_calls, 0);
         assert_eq!(status.talk_owner, None);
+    }
+
+    #[tokio::test]
+    async fn test_outbound_conference_all_panels_answer_auth_and_preview_timeout() {
+        let stream = Arc::new(Stream::new(
+            "doorbell".to_string(),
+            vec!["rtsp://127.0.0.1:8554/doorbell".to_string()],
+        ));
+        let ffmpeg = Arc::new(FfmpegManager::new("ffmpeg".into(), "".into(), None, HashMap::new()));
+        let used_ext = Arc::new(Mutex::new(HashSet::new()));
+
+        let panel1_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let panel2_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let panel1_addr = panel1_sock.local_addr().unwrap();
+        let panel2_addr = panel2_sock.local_addr().unwrap();
+
+        let cfg = SipAccountConfig {
+            stream_name: "doorbell".to_string(),
+            server: panel1_addr.to_string(),
+            domain: "127.0.0.1".to_string(),
+            extension: "101".to_string(),
+            auth_user: "camera_doorbell".to_string(),
+            password: "pw".to_string(),
+            display_name: "Front Doorbell".to_string(),
+            ring_group: None,
+            auto_answer: true,
+            local_ip: "127.0.0.1".to_string(),
+            ha_client: None,
+            max_call_duration_secs: None,
+        };
+        let account = Arc::new(SipCameraAccount::new(cfg, stream, 8554, ffmpeg, used_ext).await.unwrap());
+
+        // Start account UDP listener so responses from simulated panels are dispatched
+        let acc_runner = Arc::clone(&account);
+        let run_handle = tokio::spawn(async move {
+            let _ = acc_runner.run().await;
+        });
+
+        // Helper responder simulating an ESPHome panel answering the conference INVITE
+        // (with optional 401 Digest challenge first)
+        async fn mock_panel(sock: UdpSocket, require_auth: bool, media_port: u16, tag: &'static str) -> (bool, bool, bool, bool) {
+            let mut buf = [0u8; 4096];
+            let mut challenged = false;
+            let mut saw_call_info = false;
+            let mut saw_expected_sdp = false;
+            let mut saw_ack = false;
+            let mut saw_bye = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < deadline {
+                let rem = deadline - tokio::time::Instant::now();
+                let Ok(Ok((n, peer))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await else {
+                    break;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let Ok(msg) = SipMessage::parse(&raw) else { continue };
+                match msg.method {
+                    Some(SipMethod::Invite) => {
+                        if msg.get_header("call-info").is_some_and(|v| v.contains("answer-after=0")) {
+                            saw_call_info = true;
+                        }
+                        if msg.body.contains("a=rtpmap:96 L16/16000/1")
+                            && msg.body.contains("a=ptime:10")
+                            && msg.body.contains("m=video ")
+                            && msg.body.contains("RTP/AVP 26")
+                            && !msg.body.contains("a=rtpmap:97 H264")
+                        {
+                            saw_expected_sdp = true;
+                        }
+                        if require_auth && !challenged && msg.get_header("authorization").is_none() {
+                            challenged = true;
+                            let mut unauth = SipMessage::new_response(401, "Unauthorized");
+                            unauth.set_header("Via", msg.get_header("via").unwrap_or(""));
+                            unauth.set_header("From", msg.get_header("from").unwrap_or(""));
+                            unauth.set_header("To", &format!("{};tag={}", msg.get_header("to").unwrap_or(""), tag));
+                            unauth.set_header("Call-ID", msg.get_header("call-id").unwrap_or(""));
+                            unauth.set_header("CSeq", msg.get_header("cseq").unwrap_or(""));
+                            unauth.set_header("WWW-Authenticate", r#"Digest realm="127.0.0.1", nonce="testnonce", qop="auth""#);
+                            let _ = sock.send_to(unauth.serialize().as_bytes(), peer).await;
+                            continue;
+                        }
+                        let answer_sdp = format!(
+                            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Panel\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+                             m=audio {media_port} RTP/AVP 96\r\na=rtpmap:96 L16/16000/1\r\na=ptime:10\r\na=recvonly\r\n\
+                             m=video {} RTP/AVP 26\r\na=rtpmap:26 JPEG/90000\r\na=recvonly\r\n",
+                            media_port + 2
+                        );
+                        let mut ok = SipMessage::new_response(200, "OK");
+                        ok.set_header("Via", msg.get_header("via").unwrap_or(""));
+                        ok.set_header("From", msg.get_header("from").unwrap_or(""));
+                        ok.set_header("To", &format!("{};tag={}", msg.get_header("to").unwrap_or(""), tag));
+                        ok.set_header("Call-ID", msg.get_header("call-id").unwrap_or(""));
+                        ok.set_header("CSeq", msg.get_header("cseq").unwrap_or(""));
+                        ok.set_header("Content-Type", "application/sdp");
+                        ok.set_header("Content-Length", &answer_sdp.len().to_string());
+                        ok.body = answer_sdp;
+                        let _ = sock.send_to(ok.serialize().as_bytes(), peer).await;
+                    }
+                    Some(SipMethod::Ack) => {
+                        if saw_call_info {
+                            saw_ack = true;
+                        }
+                    }
+                    Some(SipMethod::Bye) => {
+                        saw_bye = true;
+                        let mut ok = SipMessage::new_response(200, "OK");
+                        ok.set_header("Via", msg.get_header("via").unwrap_or(""));
+                        ok.set_header("From", msg.get_header("from").unwrap_or(""));
+                        ok.set_header("To", msg.get_header("to").unwrap_or(""));
+                        ok.set_header("Call-ID", msg.get_header("call-id").unwrap_or(""));
+                        ok.set_header("CSeq", msg.get_header("cseq").unwrap_or(""));
+                        let _ = sock.send_to(ok.serialize().as_bytes(), peer).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            (saw_call_info, saw_expected_sdp, saw_ack, saw_bye)
+        }
+
+        let p1_task = tokio::spawn(mock_panel(panel1_sock, true, 43100, "tag-p1"));
+        let p2_task = tokio::spawn(mock_panel(panel2_sock, false, 43200, "tag-p2"));
+
+        let targets = vec![
+            format!("waveshare@{}", panel1_addr),
+            format!("guition@{}", panel2_addr),
+        ];
+        // Short 1s preview timeout so the test verifies auto-BYE on un-unmuted panels quickly
+        account.originate_conference_call(&targets, 1).await.unwrap();
+
+        let status_mid = account.status().await;
+        assert_eq!(status_mid.active_calls, 2, "Both panels must remain active concurrently");
+        assert_eq!(status_mid.talk_owner, None, "Preview conference starts with talk_owner = None");
+
+        // Wait for 1s preview timeout to tear down both un-unmuted panels with BYE
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let status_after = account.status().await;
+        assert_eq!(status_after.active_calls, 0);
+
+        let (r1, r2) = tokio::join!(p1_task, p2_task);
+        let (ci1, sdp1, ack1, bye1) = r1.unwrap();
+        let (ci2, sdp2, ack2, bye2) = r2.unwrap();
+        assert!(ci1 && sdp1 && ack1 && bye1, "Panel 1 should get Call-Info auto-answer, L16/ptime:10/MJPEG SDP, pass 401 auth ACK, and receive preview BYE");
+        assert!(ci2 && sdp2 && ack2 && bye2, "Panel 2 should get Call-Info auto-answer, L16/ptime:10/MJPEG SDP, ACK, and receive preview BYE");
+
+        run_handle.abort();
     }
 }

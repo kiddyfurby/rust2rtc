@@ -645,52 +645,64 @@ impl AacToG711Decoder {
         })
     }
 
-    /// Decode incoming AAC RTP packet and return G.711 (PCMU or PCMA) audio bytes at 8000 Hz.
-    pub fn decode_to_g711(&mut self, payload: &[u8], is_pcmu: bool) -> Bytes {
+    fn decode_resampled_samples(
+        &mut self,
+        payload: &[u8],
+        target_rate_hz: u32,
+        mut emit: impl FnMut(i16),
+    ) -> usize {
         self.decode_scratch.clear();
         decode_aac_payload_into(&mut self.decoder, payload, &mut self.decode_scratch);
         if self.decode_scratch.is_empty() {
-            return Bytes::new();
+            return 0;
         }
 
         let ch = self.channels.max(1);
         let in_frames = self.decode_scratch.len() / ch;
         if in_frames == 0 {
-            return Bytes::new();
+            return 0;
         }
 
-        // Resample from self.clock_rate to 8000 Hz without intermediate mono Vec allocation
-        let ratio = self.clock_rate as f64 / 8000.0;
+        let ratio = self.clock_rate as f64 / target_rate_hz as f64;
         let num_out = ((in_frames as f64) / ratio) as usize;
-        let mut out = Vec::with_capacity(num_out);
-
         let mut src_pos = 0.0f64;
         if ch == 2 {
             while (src_pos as usize) < in_frames {
                 let idx = (src_pos as usize) * 2;
                 let sample = (self.decode_scratch[idx] + self.decode_scratch[idx + 1]) * 0.5;
-                let s16 = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-                out.push(if is_pcmu {
-                    crate::backchannel::pcm::s16_to_ulaw(s16)
-                } else {
-                    crate::backchannel::pcm::s16_to_alaw(s16)
-                });
+                emit((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
                 src_pos += ratio;
             }
         } else {
             while (src_pos as usize) < in_frames {
                 let sample = self.decode_scratch[src_pos as usize];
-                let s16 = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
-                out.push(if is_pcmu {
-                    crate::backchannel::pcm::s16_to_ulaw(s16)
-                } else {
-                    crate::backchannel::pcm::s16_to_alaw(s16)
-                });
+                emit((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
                 src_pos += ratio;
             }
         }
+        num_out
+    }
 
+    /// Decode incoming AAC RTP packet and return G.711 (PCMU or PCMA) audio bytes at 8000 Hz.
+    pub fn decode_to_g711(&mut self, payload: &[u8], is_pcmu: bool) -> Bytes {
+        let mut out = Vec::with_capacity(256);
+        self.decode_resampled_samples(payload, 8000, |s16| {
+            out.push(if is_pcmu {
+                crate::backchannel::pcm::s16_to_ulaw(s16)
+            } else {
+                crate::backchannel::pcm::s16_to_alaw(s16)
+            });
+        });
         Bytes::from(out)
+    }
+
+    /// Decode incoming AAC RTP packet and return RFC 3551 big-endian L16 audio bytes at 16000 Hz.
+    pub fn decode_to_l16_16k(&mut self, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2048);
+        self.decode_resampled_samples(payload, 16000, |s16| {
+            out.extend_from_slice(&s16.to_be_bytes());
+        });
+        out
     }
 }
 
@@ -736,6 +748,28 @@ impl CameraAudioDecoder {
             }
             Self::Opus(dec) => dec.decode_to_g711(payload, target_is_pcmu).unwrap_or_default(),
             Self::Aac(dec) => dec.decode_to_g711(payload, target_is_pcmu),
+        }
+    }
+
+    /// Decode or convert incoming camera audio payload to 16000 Hz big-endian L16 PCM.
+    pub fn decode_to_l16_16k(&mut self, payload: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Direct { is_pcma, is_pcmu } => {
+                if *is_pcma || *is_pcmu {
+                    crate::backchannel::pcm::g711_8k_to_l16_16k(payload, *is_pcma)
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::Opus(dec) => {
+                let g711 = dec.decode_to_g711(payload, false).unwrap_or_default();
+                if g711.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::backchannel::pcm::g711_8k_to_l16_16k(&g711, true)
+                }
+            }
+            Self::Aac(dec) => dec.decode_to_l16_16k(payload),
         }
     }
 }

@@ -9,11 +9,13 @@ mod media;
 mod proto;
 mod rtp;
 
+use crate::config::DoorbellConfig;
 use crate::core::{Codec, MediaKind, Track};
+use crate::doorbell::DoorbellCoordinator;
 use crate::streams::Stream;
 use anyhow::{bail, Context, Result};
 use media::{MediaDecoder, MediaEvent};
-use proto::{Connection, CLASS_MODERN, MSG_ID_PING, MSG_ID_VIDEO};
+use proto::{Connection, CLASS_MODERN, MSG_ID_ALARM, MSG_ID_PING, MSG_ID_SUBSCRIBE, MSG_ID_VIDEO};
 use rtp::{detect_codec, parse_adts, AacPacketizer, VideoCodec, VideoPacketizer};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -439,6 +441,164 @@ impl BaichuanClient {
     }
 }
 
+fn extract_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = xml.find(&open)? + open.len();
+    let end = start + xml[start..].find(&close)?;
+    Some(xml[start..end].trim())
+}
+
+/// Parse a Baichuan `AlarmEventList` / `AlarmEvent` XML notification (`msg_id = 33`)
+/// for `expected_channel`. Returns `Some(true)` if visitor/doorbell press is active,
+/// `Some(false)` if matching channel event(s) have no visitor active, or `None` if unrelated.
+pub fn parse_baichuan_visitor_event(xml: &[u8], expected_channel: u8) -> Option<bool> {
+    let text = String::from_utf8_lossy(xml);
+    let mut matched_channel = false;
+
+    let mut check_block = |block: &str| -> bool {
+        let ch = extract_tag_value(block, "channelId")
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0);
+        if ch != expected_channel {
+            return false;
+        }
+        matched_channel = true;
+        if let Some(status) = extract_tag_value(block, "status")
+            && status
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok.eq_ignore_ascii_case("visitor"))
+        {
+            return true;
+        }
+        if let Some(visitor) = extract_tag_value(block, "visitor")
+            && (visitor == "1" || visitor.eq_ignore_ascii_case("true"))
+        {
+            return true;
+        }
+        false
+    };
+
+    let mut search = text.as_ref();
+    let mut saw_block = false;
+    while let Some(start) = search.find("<AlarmEvent") {
+        // Skip `<AlarmEventList` wrapper open tags
+        let after_tag = &search[start + "<AlarmEvent".len()..];
+        if after_tag.starts_with("List") {
+            search = &search[start + "<AlarmEventList".len()..];
+            continue;
+        }
+        saw_block = true;
+        if let Some(end) = search[start..].find("</AlarmEvent>") {
+            let block = &search[start..start + end + "</AlarmEvent>".len()];
+            if check_block(block) {
+                return Some(true);
+            }
+            search = &search[start + end + "</AlarmEvent>".len()..];
+        } else {
+            if check_block(&search[start..]) {
+                return Some(true);
+            }
+            break;
+        }
+    }
+
+    if !saw_block && check_block(&text) {
+        return Some(true);
+    }
+
+    if matched_channel { Some(false) } else { None }
+}
+
+/// Start a persistent Baichuan TCP 9000 push-event listener for doorbell button presses.
+pub fn start_doorbell_listener(
+    stream_name: String,
+    baichuan_url: String,
+    cfg: DoorbellConfig,
+    coordinator: Arc<DoorbellCoordinator>,
+) {
+    tokio::spawn(async move {
+        let src = match BaichuanSource::parse(&baichuan_url) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(stream = %stream_name, url = %baichuan_url, "Invalid Baichuan doorbell URL: {:#}", e);
+                return;
+            }
+        };
+        info!(
+            stream = %stream_name,
+            host = %src.host,
+            port = src.port,
+            channel = src.channel,
+            "Starting native Baichuan doorbell button listener"
+        );
+
+        loop {
+            match run_doorbell_session(&stream_name, &src, &cfg, &coordinator).await {
+                Ok(()) => warn!(stream = %stream_name, "Baichuan doorbell listener ended; reconnecting in 2s..."),
+                Err(e) => warn!(stream = %stream_name, "Baichuan doorbell listener error: {:#}; reconnecting in 2s...", e),
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
+async fn run_doorbell_session(
+    stream_name: &str,
+    src: &BaichuanSource,
+    cfg: &DoorbellConfig,
+    coordinator: &Arc<DoorbellCoordinator>,
+) -> Result<()> {
+    let mut conn = Connection::connect(&src.host, src.port).await?;
+    conn.login(&src.username, &src.password).await?;
+
+    conn.send(MSG_ID_SUBSCRIBE, CLASS_MODERN, 0, 0, 0, &[], &[], true)
+        .await
+        .context("Failed to subscribe to Baichuan push events")?;
+    info!(stream = %stream_name, host = %src.host, "Subscribed to native Baichuan push events (cmd_id=31)");
+
+    let mut keepalive = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(25),
+        Duration::from_secs(25),
+    );
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut visitor_active = false;
+
+    loop {
+        tokio::select! {
+            _ = keepalive.tick() => {
+                conn.send(MSG_ID_SUBSCRIBE, CLASS_MODERN, 0, 0, 0, &[], &[], true)
+                    .await
+                    .context("Baichuan event subscription keepalive failed")?;
+            }
+            msg_res = conn.read_message() => {
+                let msg = msg_res?;
+                if msg.msg_id == MSG_ID_ALARM {
+                    let xml_bytes = if !msg.payload.is_empty() {
+                        &msg.payload
+                    } else {
+                        &msg.extension
+                    };
+                    debug!(
+                        stream = %stream_name,
+                        xml = %String::from_utf8_lossy(xml_bytes),
+                        "Received Baichuan alarm push event (cmd_id=33)"
+                    );
+                    if let Some(is_visitor) = parse_baichuan_visitor_event(xml_bytes, src.channel) {
+                        if is_visitor && !visitor_active {
+                            visitor_active = true;
+                            info!(stream = %stream_name, channel = src.channel, "Native Baichuan visitor doorbell press detected");
+                            coordinator.on_press(stream_name, "baichuan", cfg).await;
+                        } else if !is_visitor {
+                            visitor_active = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +645,25 @@ mod tests {
         assert_eq!(idle_stop_ticks(0), 2);
         assert_eq!(idle_stop_ticks(1), 1);
         assert_eq!(idle_stop_ticks(86400), 3456);
+    }
+
+    #[test]
+    fn parses_visitor_alarm_event_xml() {
+        let visitor_xml = br#"<?xml version="1.0" encoding="UTF-8" ?>
+<AlarmEventList version="1.1">
+  <AlarmEvent version="1.1">
+    <channelId>0</channelId>
+    <status>MD,visitor</status>
+    <AItype>people</AItype>
+  </AlarmEvent>
+</AlarmEventList>"#;
+        assert_eq!(parse_baichuan_visitor_event(visitor_xml, 0), Some(true));
+        assert_eq!(parse_baichuan_visitor_event(visitor_xml, 1), None);
+
+        let motion_only_xml = br#"<AlarmEventList version="1.1"><AlarmEvent version="1.1"><channelId>0</channelId><status>MD</status></AlarmEvent></AlarmEventList>"#;
+        assert_eq!(parse_baichuan_visitor_event(motion_only_xml, 0), Some(false));
+
+        let multi_block = br#"<AlarmEventList><AlarmEvent><channelId>0</channelId><status>MD</status></AlarmEvent><AlarmEvent><channelId>0</channelId><status>visitor</status></AlarmEvent></AlarmEventList>"#;
+        assert_eq!(parse_baichuan_visitor_event(multi_block, 0), Some(true));
     }
 }

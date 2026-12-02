@@ -63,6 +63,7 @@ pub struct AppState {
     pub ffmpeg: Arc<FfmpegManager>,
     pub webrtc: Arc<WebRtcManager>,
     pub sip: Arc<crate::sip::SipManager>,
+    pub doorbell: Arc<crate::doorbell::DoorbellCoordinator>,
     pub record: Arc<crate::record::RecordManager>,
     pub rtsp_port: u16,
     pub api_listen: String,
@@ -150,6 +151,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/sip/hangup", post(api_sip_hangup_handler).get(api_sip_hangup_handler))
         .route("/api/sip/takeover", post(api_sip_takeover_handler).get(api_sip_takeover_handler))
         .route("/api/sip/accounts", get(api_sip_accounts_handler))
+        .route("/api/doorbell/benchmark", get(api_doorbell_benchmark_handler))
+        .route("/api/doorbell/ring", post(api_doorbell_ring_handler).get(api_doorbell_ring_handler))
         .route("/api/record", get(api_record_handler))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -2057,6 +2060,39 @@ async fn api_sip_takeover_handler(
                 "status": "taken_over",
                 "stream": query.stream,
                 "call_id": call_id,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": e.to_string(),
+            })),
+        ),
+    }
+}
+
+async fn api_doorbell_benchmark_handler(
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    Json(state.doorbell.benchmark_snapshot().await)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DoorbellRingQuery {
+    pub stream: Option<String>,
+}
+
+async fn api_doorbell_ring_handler(
+    State(state): State<AppState>,
+    Query(query): Query<DoorbellRingQuery>,
+) -> impl IntoResponse {
+    let stream = query.stream.unwrap_or_else(|| "doorbell".to_string());
+    match state.doorbell.manual_ring(&stream).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ringing",
+                "stream": stream,
             })),
         ),
         Err(e) => (

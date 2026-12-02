@@ -27,6 +27,8 @@ pub const CLASS_MODERN_ALT: u16 = 0x0000;
 
 pub const MSG_ID_LOGIN: u32 = 1;
 pub const MSG_ID_VIDEO: u32 = 3;
+pub const MSG_ID_SUBSCRIBE: u32 = 31;
+pub const MSG_ID_ALARM: u32 = 33;
 pub const MSG_ID_PING: u32 = 93;
 
 /// Maximum accepted body length, protects against desync allocating huge buffers.

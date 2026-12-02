@@ -4,24 +4,23 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use std::time::Duration;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::config::DoorbellConfig;
-use crate::sip::SipManager;
+use crate::doorbell::DoorbellCoordinator;
 
 /// Start background listener for Home Assistant doorbell visitor events
 pub fn start_doorbell_subscriber(
     ha_url: String,
     ha_token: String,
     doorbells: HashMap<String, DoorbellConfig>,
-    sip_manager: Arc<SipManager>,
+    coordinator: Arc<DoorbellCoordinator>,
 ) {
     tokio::spawn(async move {
-        run_subscriber_loop(ha_url, ha_token, doorbells, sip_manager).await;
+        run_subscriber_loop(ha_url, ha_token, doorbells, coordinator).await;
     });
 }
 
@@ -49,10 +48,9 @@ async fn run_subscriber_loop(
     ha_url: String,
     ha_token: String,
     doorbells: HashMap<String, DoorbellConfig>,
-    sip_manager: Arc<SipManager>,
+    coordinator: Arc<DoorbellCoordinator>,
 ) {
     let ws_url = normalize_ws_url(&ha_url);
-    let last_triggers: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
 
     info!(
         url = %ws_url,
@@ -61,7 +59,7 @@ async fn run_subscriber_loop(
     );
 
     loop {
-        match connect_and_listen(&ws_url, &ha_token, &doorbells, &sip_manager, &last_triggers).await {
+        match connect_and_listen(&ws_url, &ha_token, &doorbells, &coordinator).await {
             Ok(()) => {
                 info!("Home Assistant WebSocket disconnected cleanly; reconnecting in 5s...");
             }
@@ -77,8 +75,7 @@ async fn connect_and_listen(
     ws_url: &str,
     ha_token: &str,
     doorbells: &HashMap<String, DoorbellConfig>,
-    sip_manager: &Arc<SipManager>,
-    last_triggers: &Arc<Mutex<HashMap<String, Instant>>>,
+    coordinator: &Arc<DoorbellCoordinator>,
 ) -> Result<()> {
     let connect_timeout = Duration::from_secs(10);
     let (ws_stream, _) = tokio::time::timeout(connect_timeout, connect_async(ws_url))
@@ -123,9 +120,12 @@ async fn connect_and_listen(
 
     info!("Authenticated with Home Assistant WebSocket successfully");
 
-    // 4. Subscribe to triggers for each configured doorbell
+    // 4. Subscribe to triggers for each configured doorbell entity
     let mut subscriptions = HashMap::new();
     for (stream_name, cfg) in doorbells {
+        if cfg.entity.trim().is_empty() {
+            continue;
+        }
         let id = msg_id.fetch_add(1, Ordering::SeqCst);
         let sub_payload = json!({
             "id": id,
@@ -227,40 +227,7 @@ async fn connect_and_listen(
                                 continue;
                             }
 
-                            // Enforce cooldown
-                            let now = Instant::now();
-                            let cooldown_dur = Duration::from_secs(cfg.cooldown_seconds);
-                            {
-                                let mut last_map = last_triggers.lock().await;
-                                if let Some(last_time) = last_map.get(stream_name)
-                                    && now.duration_since(*last_time) < cooldown_dur {
-                                        info!(
-                                            stream = %stream_name,
-                                            entity = %cfg.entity,
-                                            cooldown_left_sec = (cooldown_dur - now.duration_since(*last_time)).as_secs(),
-                                            "Doorbell button press ignored due to active cooldown"
-                                        );
-                                        continue;
-                                    }
-                                last_map.insert(stream_name.clone(), now);
-                            }
-
-                            info!(
-                                stream = %stream_name,
-                                entity = %cfg.entity,
-                                targets = ?cfg.sip_targets,
-                                "Doorbell button pressed! Initiating parallel intercom ring group"
-                            );
-
-                            let sip = Arc::clone(sip_manager);
-                            let stream = stream_name.clone();
-                            let doorbell_cfg = cfg.clone();
-
-                            tokio::spawn(async move {
-                                if let Err(e) = sip.trigger_doorbell_call(&stream, &doorbell_cfg).await {
-                                    warn!(stream = %stream, "Error during doorbell call trigger: {}", e);
-                                }
-                            });
+                            coordinator.on_press(stream_name, "ha_ws", cfg).await;
                         }
                 }
             }

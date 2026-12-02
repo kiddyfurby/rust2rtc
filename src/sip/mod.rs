@@ -110,7 +110,7 @@ impl SipManager {
         account.takeover(selector).await
     }
 
-    /// Trigger doorbell call according to DoorbellConfig (parallel SIP targets or HA destination)
+    /// Trigger doorbell call according to DoorbellConfig (conference fan-out, parallel ring group, or HA destination)
     pub async fn trigger_doorbell_call(&self, stream_name: &str, config: &crate::config::DoorbellConfig) -> Result<()> {
         let accounts = self.accounts.read().await;
         let account = accounts
@@ -118,12 +118,24 @@ impl SipManager {
             .ok_or_else(|| anyhow::anyhow!("No SIP account registered for stream '{}'", stream_name))?;
 
         if !config.sip_targets.is_empty() {
-            info!(
-                stream = %stream_name,
-                targets = ?config.sip_targets,
-                "Initiating parallel conference call to intercom targets"
-            );
-            account.originate_parallel_call(&config.sip_targets).await
+            if config.conference {
+                info!(
+                    stream = %stream_name,
+                    targets = ?config.sip_targets,
+                    preview_timeout_secs = config.preview_timeout_secs,
+                    "Initiating SIP doorbell video conference call to intercom panels"
+                );
+                account
+                    .originate_conference_call(&config.sip_targets, config.preview_timeout_secs)
+                    .await
+            } else {
+                info!(
+                    stream = %stream_name,
+                    targets = ?config.sip_targets,
+                    "Initiating parallel conference call to intercom targets"
+                );
+                account.originate_parallel_call(&config.sip_targets).await
+            }
         } else if let Some(ref ha_dest) = config.ha_destination {
             info!(
                 stream = %stream_name,

@@ -75,13 +75,35 @@ pub struct HaConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DoorbellConfig {
+    /// Home Assistant binary_sensor entity ID (e.g. `binary_sensor.front_doorbell_visitor`).
+    /// Optional when `baichuan` native button detection is configured.
+    #[serde(default)]
     pub entity: String,
+    /// Native Reolink Baichuan TCP 9000 URL (e.g. `baichuan://admin:pass@192.168.1.42:9000`).
+    /// Can be configured alongside `entity` to trigger fast and benchmark both detectors.
+    #[serde(default)]
+    pub baichuan: Option<String>,
+    /// Intercom extensions, usernames, SIP URIs, or `ip:port` targets to ring when pressed.
     #[serde(default)]
     pub sip_targets: Vec<String>,
     #[serde(default)]
     pub ha_destination: Option<String>,
+    /// Keep all answering panels connected concurrently (muted video-only until unmute takeover).
+    #[serde(default = "default_doorbell_conference")]
+    pub conference: bool,
+    /// Seconds before unanswered/un-unmuted preview panels receive BYE (0 = disabled).
+    #[serde(default = "default_doorbell_preview_timeout")]
+    pub preview_timeout_secs: u64,
     #[serde(default = "default_doorbell_cooldown")]
     pub cooldown_seconds: u64,
+}
+
+fn default_doorbell_conference() -> bool {
+    true
+}
+
+fn default_doorbell_preview_timeout() -> u64 {
+    30
 }
 
 fn default_doorbell_cooldown() -> u64 {
@@ -515,5 +537,26 @@ streams:
         let doorbell = base.streams.get("doorbell").expect("doorbell stream");
         assert_eq!(doorbell.to_vec(), vec!["rtsp://new"]);
         assert_eq!(doorbell.keep_warm_secs(), Some(60));
+    }
+
+    #[test]
+    fn test_doorbell_config_conference_and_baichuan_defaults() {
+        let yaml = r#"
+doorbells:
+  doorbell:
+    entity: "binary_sensor.doorbell_visitor"
+    baichuan: "baichuan://admin:secret@192.0.2.42:9000"
+    sip_targets:
+      - "105"
+      - "guition-panel"
+"#;
+        let cfg: Config = serde_yaml::from_str(yaml).expect("parse doorbell config");
+        let db = cfg.doorbells.get("doorbell").expect("doorbell entry");
+        assert_eq!(db.entity, "binary_sensor.doorbell_visitor");
+        assert_eq!(db.baichuan.as_deref(), Some("baichuan://admin:secret@192.0.2.42:9000"));
+        assert_eq!(db.sip_targets, vec!["105", "guition-panel"]);
+        assert!(db.conference);
+        assert_eq!(db.preview_timeout_secs, 30);
+        assert_eq!(db.cooldown_seconds, 15);
     }
 }
