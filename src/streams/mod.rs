@@ -1205,10 +1205,28 @@ impl Stream {
             total_consumers += track.consumer_count();
             total_packets += track.packets_total.load(Ordering::Relaxed);
             total_bytes += track.bytes_total.load(Ordering::Relaxed);
+            // go2rtc serializes media kind lowercase ("video"/"audio"); match it
+            // exactly. Frigate parses these strings case-sensitively
+            // (media.includes("audio, ...")) to detect audio features.
+            let kind_str = match track.kind {
+                MediaKind::Video => "video",
+                MediaKind::Audio => "audio",
+            };
             medias.push(format!(
-                "{:?}, sendonly, {}/{}",
-                track.kind, track.codec.name, track.codec.clock_rate
+                "{}, sendonly, {}/{}",
+                kind_str, track.codec.name, track.codec.clock_rate
             ));
+            // Frigate's speaker/unmute button (supportsAudioOutput) requires the
+            // producer to report audio as "audio, recvonly" (viewer receives audio),
+            // while the mic/talk button (supports2WayTalk) needs "audio, sendonly".
+            // Expose both so both buttons appear; this only affects Frigate's
+            // audio-feature detection, not media delivery or codec negotiation.
+            if track.kind == MediaKind::Audio {
+                medias.push(format!(
+                    "{}, recvonly, {}/{}",
+                    kind_str, track.codec.name, track.codec.clock_rate
+                ));
+            }
         }
 
         let mjpeg_consumers = {
@@ -1271,7 +1289,7 @@ impl Stream {
                 id: Some(3),
                 consumer_type: "HTTP MJPEG client".to_string(),
                 remote_addr: None,
-                medias: vec!["Video, sendonly, JPEG/90000".to_string()],
+                medias: vec!["video, sendonly, JPEG/90000".to_string()],
                 send: None,
             });
         }
