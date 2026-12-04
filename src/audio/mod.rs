@@ -1064,7 +1064,6 @@ mod tests {
 
     #[test]
     fn test_g711_to_aac_roundtrip() {
-        // G.711 -> AAC-LC for the recording track: the produced access units must
         // be valid AAC-LC that decodes back to exactly 1024 samples per frame.
         for codec in [Codec::new_pcma(), Codec::new_pcmu()] {
             let mut enc = G711ToAacEncoder::new(&codec);
@@ -1100,6 +1099,48 @@ mod tests {
                 _ => 0,
             };
             assert_eq!(n, 1024, "one AAC-LC frame decodes to 1024 samples");
+        }
+    }
+
+    /// Timing harness for the G.711 -> AAC-LC hot path (recordings + MSE live).
+    /// Run with:
+    ///   cargo test --release --lib audio::tests::bench_g711_to_aac -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_g711_to_aac() {
+        use std::time::Instant;
+        for codec in [Codec::new_pcma(), Codec::new_pcmu()] {
+            let mut enc = G711ToAacEncoder::new(&codec);
+            // 60 s of 20 ms packets = 3000 packets.
+            let packets = 3000usize;
+            // Varying payload (LCG) so the encoder sees a non-trivial signal,
+            // not the near-silence a constant byte would decode to.
+            let payload: Vec<u8> = (0..160)
+                .map(|i| (i as u8).wrapping_mul(73).wrapping_add(19))
+                .collect();
+            let mut out: Vec<AudioSample> = Vec::with_capacity(4096);
+            // Warm up.
+            for seq in 0..50u16 {
+                let rtp = RtpPacket::create(8, seq, seq as u32 * 160, 1234, false, &payload);
+                enc.process_packet_into(&rtp, &mut out);
+            }
+            out.clear();
+            let t0 = Instant::now();
+            for seq in 0..packets as u16 {
+                let rtp = RtpPacket::create(8, seq, seq as u32 * 160, 1234, false, &payload);
+                enc.process_packet_into(&rtp, &mut out);
+            }
+            let dt = t0.elapsed();
+            let audio_secs = packets as f64 * 0.02;
+            println!(
+                "{:?}: encoded {:.1}s audio in {:.2} ms => {:.1}x realtime, {:.3} ms/frame, {} frames",
+                codec.name,
+                audio_secs,
+                dt.as_secs_f64() * 1000.0,
+                audio_secs / dt.as_secs_f64(),
+                dt.as_secs_f64() * 1000.0 / (packets as f64 / 6.4),
+                out.len()
+            );
         }
     }
 }

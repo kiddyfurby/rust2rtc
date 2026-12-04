@@ -41,11 +41,11 @@ RTSP / Baichuan ─────► rust2rtc ─► RTSP relay (:8554)
 ## Feature highlights
 
 - **In-process RTSP & Reolink Baichuan clients** — no `ffmpeg -c copy` ingestion; native RTSP Digest/Basic auth & TCP interleaved transport alongside native `baichuan://` TCP 9000 H.264/H.265 video + AAC audio ingest.
-- **WebRTC & MSE with audio** — WHEP (`/api/webrtc`), go2rtc WebSocket signaling (`/api/ws?src=`), and MSE/fMP4 live streams with native AAC remux or tuned G.711 → Opus audio.
+- **WebRTC & MSE with audio** — WHEP (`/api/webrtc`), go2rtc WebSocket signaling (`/api/ws?src=`), MSE/fMP4 live streams with AAC audio (native remux or tuned G.711 → AAC-LC for Safari/iOS), and WebRTC with universally-supported Opus.
 - **Two-way audio** — pure-Rust AAC/G.711 → Opus and AAC/G.711 → `L16/16000/1` transcoding with camera-clock lip-sync and shared broadcast tracks.
 - **SIP intercom & multi-panel conference** — auto-registration, multi-panel video fan-out with exclusive talk takeover (re-INVITE or active-audio mic arbitration), outbound doorbell conference calling with muted auto-answer preview (`Call-Info: answer-after=0`) and configurable timeout, per-target routed local IP, H.264 and RFC 2435 JPEG video, and PCMA/PCMU/L16 audio.
 - **Doorbell button triggers & benchmarking** — native Reolink Baichuan TCP 9000 push events alongside Home Assistant `binary_sensor.*_visitor` WebSocket triggers, with cooldown deduplication and trigger-latency benchmarking (`/api/doorbell/benchmark`, `/api/doorbell/ring`).
-- **Zero-FFmpeg recording** — in-process MP4 video + audio (AAC/Opus) segments for Frigate's cache via a tiny `ffmpeg` shim.
+- **Zero-FFmpeg recording** — in-process MP4 video + AAC audio segments (native remux or G.711 → AAC-LC, nginx-vod HLS compatible) for Frigate's cache via a tiny `ffmpeg` shim.
 - **Snapshots & MJPEG** — `/api/frame.jpeg` and `/api/stream.mjpeg` with shared transcoder deduplication.
 - **REST API** — `/api/streams`, SIP controls (`/api/sip/accounts`, `/api/sip/call`, `/api/sip/takeover`, `/api/sip/hangup`), doorbell controls (`/api/doorbell/ring`, `/api/doorbell/benchmark`), and a built-in dashboard on `:1984`.
 
@@ -176,7 +176,7 @@ See [`rust2rtc.sample.yaml`](rust2rtc.sample.yaml) for every option — streams,
 | go2rtc REST streams API | ✅ GET / PUT / POST / DELETE |
 | go2rtc WebSocket signaling (`/api/ws`) | ✅ |
 | WebRTC WHEP (`/api/webrtc`) | ✅ H.264 & H.265 |
-| MSE / fMP4 | ✅ video + audio (AAC / Opus) |
+| MSE / fMP4 | ✅ video + audio (AAC) |
 | RTSP server & client (TCP) | ✅ |
 | Reolink Baichuan (`baichuan://`, TCP 9000) | ✅ H.264, H.265, AAC & doorbell push |
 | SIP intercom & multi-panel conference (G.711, L16, H.264, RFC 2435 JPEG) | ✅ |
