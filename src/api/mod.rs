@@ -1623,10 +1623,11 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                     let client_codecs_str = client_codecs.join(",");
 
                     // Deliver audio over MSE whenever the source has an audio track we can carry
-                    // (AAC remux, or PCMA/PCMU -> Opus transcode). Declaring opus/mp4a in the MSE
+                    // (AAC remux, or PCMA/PCMU -> AAC-LC transcode). Declaring mp4a in the MSE
                     // mime lets the browser create an audio SourceBuffer. We default to sending
                     // audio because Frigate's MSE client only requests video codecs for PCMA
-                    // sources (it never negotiates opus), which previously left MSE audio silent.
+                    // sources, which previously left MSE audio silent. AAC is used for all MSE
+                    // audio (not Opus) because Safari/iOS cannot play Opus-in-MSE.
                     // WebRTC and recordings are unaffected (separate paths).
                     let allow_audio = has_audio;
                     let copy_audio = has_aac && allow_audio;
@@ -1682,7 +1683,11 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                         // codec in the fMP4 is AAC when we remux an AAC source,
                         // otherwise Opus (transcoded from PCMA/PCMU).
                         let audio_codec_str = if allow_audio {
-                            if has_aac { "mp4a.40.2" } else { "opus" }
+                            // All MSE audio is AAC: AAC sources are remuxed, G.711
+                            // sources are transcoded PCMA/PCMU -> AAC-LC. AAC-in-MSE
+                            // is universally supported (incl. Safari/iOS); Opus-in-MSE
+                            // is not, so G.711 must not be declared as `opus`.
+                            "mp4a.40.2"
                         } else {
                             ""
                         };
@@ -1747,7 +1752,9 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                             if name.contains("AAC") || name.contains("MP4A") || name.contains("MPEG4-GENERIC") {
                                 crate::streams::MseAudioMode::AacRemux
                             } else {
-                                crate::streams::MseAudioMode::OpusTranscode
+                                // G.711 (PCMA/PCMU) -> AAC-LC. Safari/iOS has no
+                                // Opus-in-MSE, so MSE audio must be AAC.
+                                crate::streams::MseAudioMode::AacTranscode
                             }
                         });
                         let broadcaster = stream.get_or_create_mse_broadcaster(

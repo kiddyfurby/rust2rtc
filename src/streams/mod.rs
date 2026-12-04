@@ -50,6 +50,13 @@ pub enum MseAudioMode {
     AacRemux,
     /// Transcode to Opus via `AudioTranscoder` (PCMA/PCMU/other).
     OpusTranscode,
+    /// Transcode G.711 (PCMA/PCMU) to AAC-LC via `G711ToAacEncoder`.
+    ///
+    /// Safari (incl. iOS) does not support Opus-in-MSE, so a G.711 source's live
+    /// MSE audio must be AAC or Safari drops the audio track while still playing
+    /// video. AAC-in-MSE is universally supported, so all G.711 MSE audio uses
+    /// this mode. WebRTC keeps Opus (separate path, Opus-in-WebRTC is universal).
+    AacTranscode,
 }
 
 pub struct SipJpegBroadcaster {
@@ -687,29 +694,46 @@ impl Stream {
 
         // Decide the audio codec config for the init segment up-front so the
         // `moov` declares the right sample entry before any fragment arrives.
-        let (audio_codec, audio_tx) = if let (Some(atrack), Some(mode)) = (&audio_track, audio_mode) {
-            let cfg = match mode {
+        // For `AacTranscode` we also build the G.711 -> AAC encoder here (its
+        // sample rate/channels/ASC define the config) and hand it to the worker.
+        let (audio_codec, audio_tx, aac_enc) = if let (Some(atrack), Some(mode)) = (&audio_track, audio_mode) {
+            let (cfg, enc) = match mode {
                 MseAudioMode::AacRemux => {
                     let asc = crate::mp4::parse_aac_config(
                         atrack.codec.fmtp.as_deref(),
                         atrack.codec.clock_rate,
                         atrack.codec.channels.unwrap_or(1) as usize,
                     );
-                    crate::mp4::AudioCodecConfig::Aac {
-                        channels: atrack.codec.channels.unwrap_or(1) as u16,
-                        sample_rate: atrack.codec.clock_rate,
-                        config: asc,
-                    }
+                    (
+                        crate::mp4::AudioCodecConfig::Aac {
+                            channels: atrack.codec.channels.unwrap_or(1) as u16,
+                            sample_rate: atrack.codec.clock_rate,
+                            config: asc,
+                        },
+                        None,
+                    )
                 }
-                MseAudioMode::OpusTranscode => crate::mp4::AudioCodecConfig::Opus {
-                    channels: atrack.codec.channels.map(|c| c.clamp(1, 2) as u16).unwrap_or(1),
-                    sample_rate: 48000,
-                },
+                MseAudioMode::OpusTranscode => (
+                    crate::mp4::AudioCodecConfig::Opus {
+                        channels: atrack.codec.channels.map(|c| c.clamp(1, 2) as u16).unwrap_or(1),
+                        sample_rate: 48000,
+                    },
+                    None,
+                ),
+                MseAudioMode::AacTranscode => {
+                    let e = crate::audio::G711ToAacEncoder::new(&atrack.codec);
+                    let cfg = crate::mp4::AudioCodecConfig::Aac {
+                        channels: e.channels(),
+                        sample_rate: e.sample_rate(),
+                        config: e.asc().to_vec(),
+                    };
+                    (cfg, Some(e))
+                }
             };
             let (atx, _arx) = broadcast::channel::<MseAudioFrame>(256);
-            (Some(cfg), Some(atx))
+            (Some(cfg), Some(atx), enc)
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let (tx, _rx) = broadcast::channel::<MseFrame>(64);
@@ -731,7 +755,7 @@ impl Stream {
             let stream_name = self.name.clone();
             let init_segment_w = Arc::clone(&init_segment);
             tokio::spawn(async move {
-                run_mse_audio_worker(stream_name, atrack, acfg, atx, init_segment_w).await;
+                run_mse_audio_worker(stream_name, atrack, acfg, atx, init_segment_w, aac_enc).await;
             });
         }
 
@@ -1446,6 +1470,7 @@ async fn run_mse_audio_worker(
     audio_cfg: crate::mp4::AudioCodecConfig,
     atx: broadcast::Sender<MseAudioFrame>,
     _init_segment_w: Arc<std::sync::RwLock<Option<Bytes>>>,
+    mut aac_transcoder: Option<crate::audio::G711ToAacEncoder>,
 ) {
     use crate::core::RtpPacket;
     use crate::mp4::{AudioCodecConfig, AudioSample};
@@ -1542,6 +1567,13 @@ async fn run_mse_audio_worker(
                     data: payload.to_vec(),
                 });
                 frag_duration_sum += dur as u64;
+            }
+        } else if let Some(tc) = aac_transcoder.as_mut() {
+            // G.711 -> AAC-LC transcode: each produced access unit is 1024 samples.
+            let before = samples_out.len();
+            tc.process_packet_into(&packet, samples_out);
+            for s in &samples_out[before..] {
+                frag_duration_sum += s.duration as u64;
             }
         } else if is_aac {
             // AAC remux: extract raw AU from RFC3640 AU-header or raw payload.
