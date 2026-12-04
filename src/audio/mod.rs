@@ -1,9 +1,11 @@
 #![allow(dead_code)]
 
 use crate::core::{Codec, RtpPacket};
+use crate::mp4::AudioSample;
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use opus_pure::{Application, Bandwidth, OpusEncoder, Signal};
+use rusty_aac::{AacEncoder, AacEncoderConfig, audio_specific_config_bytes};
 use symphonia_codec_aac::AacDecoder;
 use symphonia_core::audio::{Audio, GenericAudioBufferRef};
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
@@ -224,6 +226,148 @@ impl AudioTranscoder {
 
         if offset > 0 {
             self.pcm_buffer.drain(..offset);
+        }
+    }
+}
+
+/// Pure-Rust G.711 (PCMA/PCMU) -> AAC-LC encoder for MP4 recordings.
+///
+/// Frigate plays recordings through nginx-vod HLS (MPEG-TS), which cannot carry
+/// Opus, and standard Frigate records AAC (`preset-record-generic-audio-aac`).
+/// The live/WebRTC paths keep Opus (see [`AudioTranscoder`]); only the recording
+/// track is transcoded to AAC-LC so the MP4 -> HLS pipeline keeps audio.
+///
+/// The encoder runs in streaming mode: after each `push_pcm`, every AAC frame
+/// whose window decisions are final (two frames behind the input) is emitted via
+/// `next_packet`. Each packet is one raw AAC-LC access unit (1024 samples).
+pub struct G711ToAacEncoder {
+    encoder: AacEncoder,
+    source_codec: String,
+    source_rate: u32,
+    source_channels: usize,
+    enc_rate: u32,
+    enc_channels: u16,
+    decode_scratch: Vec<f32>,
+    pcm_buffer: Vec<f32>,
+    asc: Vec<u8>,
+}
+
+impl G711ToAacEncoder {
+    /// G.711 is always 8 kHz mono and AAC-LC supports 8 kHz natively, so no
+    /// resampling is needed in the common case. 48 kb/s mono is transparent for
+    /// narrowband speech.
+    pub fn new(codec: &Codec) -> Self {
+        let name_upper = codec.name.to_uppercase();
+        let source_rate = codec.clock_rate.max(1);
+        let source_channels = codec.channels.unwrap_or(1).max(1) as usize;
+        let enc_rate = match source_rate {
+            8000 | 16000 | 24000 | 32000 | 44100 | 48000 => source_rate,
+            _ => 8000,
+        };
+        let enc_channels = source_channels.clamp(1, 2) as u16;
+
+        let mut encoder = AacEncoder::new(AacEncoderConfig {
+            bitrate_bps: if enc_channels == 1 { 48_000 } else { 96_000 },
+            ..AacEncoderConfig::default()
+        });
+        // Emit frames as PCM arrives instead of buffering the whole stream.
+        encoder.set_streaming(true);
+
+        let asc = audio_specific_config_bytes(enc_rate, enc_channels);
+
+        info!(
+            codec = %name_upper,
+            rate = source_rate,
+            channels = source_channels,
+            enc_rate = enc_rate,
+            enc_channels = enc_channels,
+            "Recording audio transcoder initialized ({} -> AAC-LC {}Hz {}ch)",
+            name_upper,
+            enc_rate,
+            enc_channels
+        );
+
+        Self {
+            encoder,
+            source_codec: name_upper,
+            source_rate,
+            source_channels,
+            enc_rate,
+            enc_channels,
+            decode_scratch: Vec::with_capacity(2048),
+            pcm_buffer: Vec::with_capacity(4096),
+            asc,
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.enc_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.enc_channels
+    }
+
+    /// MP4 `esds` `DecoderSpecificInfo` (AudioSpecificConfig) for the AAC track.
+    pub fn asc(&self) -> &[u8] {
+        &self.asc
+    }
+
+    /// Decode one G.711 RTP packet, feed the encoder, and append any ready AAC
+    /// access units to `out` (caller-reused buffer).
+    pub fn process_packet_into(&mut self, packet: &RtpPacket, out: &mut Vec<AudioSample>) {
+        let payload = packet.payload();
+        if payload.is_empty() {
+            return;
+        }
+
+        self.decode_scratch.clear();
+        if self.source_codec.contains("PCMU") {
+            decode_pcmu_payload_into(payload, &mut self.decode_scratch);
+        } else if self.source_codec.contains("PCMA") {
+            decode_pcma_payload_into(payload, &mut self.decode_scratch);
+        } else {
+            return;
+        }
+        if self.decode_scratch.is_empty() {
+            return;
+        }
+
+        if self.source_rate == self.enc_rate && self.source_channels == self.enc_channels as usize {
+            self.pcm_buffer.extend_from_slice(&self.decode_scratch);
+        } else {
+            resample_audio(
+                &self.decode_scratch,
+                self.source_rate,
+                self.source_channels,
+                self.enc_rate,
+                self.enc_channels as usize,
+                &mut self.pcm_buffer,
+            );
+        }
+
+        if !self.pcm_buffer.is_empty() {
+            if let Err(e) = self
+                .encoder
+                .push_pcm(&self.pcm_buffer, self.enc_channels, self.enc_rate)
+            {
+                warn!("AAC encode push_pcm error: {e}");
+            }
+            self.pcm_buffer.clear();
+        }
+
+        loop {
+            match self.encoder.next_packet() {
+                Ok(pkt) => out.push(AudioSample {
+                    duration: pkt.duration,
+                    data: pkt.data,
+                }),
+                Err(rusty_aac::Error::Again) | Err(rusty_aac::Error::Eof) => break,
+                Err(e) => {
+                    warn!("AAC encode next_packet error: {e}");
+                    break;
+                }
+            }
         }
     }
 }
@@ -916,5 +1060,46 @@ mod tests {
         pcmu_tc.process_packet_into(&RtpPacket::create(0, 1, 0, 1, false, &[0xFF; 320]), &mut pkts);
         assert_eq!(pkts.len(), 2);
         assert_eq!(pkts[1].timestamp.wrapping_sub(pkts[0].timestamp), 960);
+    }
+
+    #[test]
+    fn test_g711_to_aac_roundtrip() {
+        // G.711 -> AAC-LC for the recording track: the produced access units must
+        // be valid AAC-LC that decodes back to exactly 1024 samples per frame.
+        for codec in [Codec::new_pcma(), Codec::new_pcmu()] {
+            let mut enc = G711ToAacEncoder::new(&codec);
+            assert_eq!(enc.sample_rate(), 8000);
+            assert_eq!(enc.channels(), 1);
+            assert_eq!(enc.asc().len(), 2); // 2-byte AudioSpecificConfig for 8kHz mono
+
+            // Push ~600ms of 20ms G.711 packets; streaming AAC emits frames two
+            // frames behind, so this yields several access units.
+            let mut samples = Vec::new();
+            for seq in 0..30u16 {
+                let payload = vec![(seq as u8).wrapping_mul(7); 160];
+                let rtp = RtpPacket::create(8, seq, seq as u32 * 160, 1234, false, &payload);
+                enc.process_packet_into(&rtp, &mut samples);
+            }
+            assert!(!samples.is_empty(), "expected AAC access units");
+            assert!(samples.iter().all(|s| s.duration == 1024));
+
+            // Decode the first access unit with symphonia to prove it is valid AAC-LC.
+            let supported = symphonia_codec_aac::AacDecoder::supported_codecs();
+            assert!(!supported.is_empty());
+            let mut params = AudioCodecParameters::new();
+            params.for_codec(supported[0].id);
+            params.with_sample_rate(8000);
+            params.with_extra_data(enc.asc().to_vec().into_boxed_slice());
+            let mut dec = symphonia_codec_aac::AacDecoder::try_new(&params, &AudioDecoderOptions::default())
+                .expect("symphonia aac decoder");
+            let pkt = PacketRef::new(0, Timestamp::from(0u32), Duration::from(1024u32), &samples[0].data);
+            let out = dec.decode_ref(&pkt).expect("decode produced AAC access unit");
+            let n = match &out {
+                GenericAudioBufferRef::F32(b) => b.samples_planar(),
+                GenericAudioBufferRef::S16(b) => b.samples_planar(),
+                _ => 0,
+            };
+            assert_eq!(n, 1024, "one AAC-LC frame decodes to 1024 samples");
+        }
     }
 }

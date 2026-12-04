@@ -1,6 +1,6 @@
 [package]
 name = "rust2rtc"
-version = "0.10.3"
+version = "0.10.4"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -42,6 +42,8 @@ libc = "0.2"
 symphonia-core = "0.6.1"
 symphonia-codec-aac = "0.6.1"
 opus-pure = "0.2.2"
+# Pure-Rust AAC-LC encoder (no C/FFI) for G.711 -> AAC recording transcode.
+rusty_aac = "2.3"
 tokio-tungstenite = "0.26"
 aes = "0.9"
 cfb-mode = "0.9"

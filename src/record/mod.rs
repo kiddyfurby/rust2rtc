@@ -530,7 +530,9 @@ pub struct AudioCaptureBuf {
     samples: Vec<AudioSample>,
     clock_rate: u32,
     last_rtp_ts: Option<u32>,
-    transcoder: Option<crate::audio::AudioTranscoder>,
+    /// G.711 (PCMA/PCMU) -> AAC-LC transcoder for the recording track. `None`
+    /// when the camera already sends AAC (frames are remuxed unchanged).
+    aac_transcoder: Option<crate::audio::G711ToAacEncoder>,
     is_aac: bool,
 }
 
@@ -538,52 +540,46 @@ impl AudioCaptureBuf {
     fn new(codec: crate::core::Codec) -> Self {
         let name = codec.name.to_uppercase();
         let is_aac = name.contains("AAC") || name.contains("MP4A") || name.contains("MPEG4-GENERIC");
-        let config = if is_aac {
+        let (config, aac_transcoder) = if is_aac {
+            // Camera already sends AAC: remux the access units unchanged.
             let asc = crate::mp4::parse_aac_config(
                 codec.fmtp.as_deref(),
                 codec.clock_rate,
                 codec.channels.unwrap_or(1) as usize,
             );
-            Some(AudioCodecConfig::Aac {
-                channels: codec.channels.unwrap_or(1) as u16,
-                sample_rate: codec.clock_rate,
-                config: asc,
-            })
+            (
+                Some(AudioCodecConfig::Aac {
+                    channels: codec.channels.unwrap_or(1) as u16,
+                    sample_rate: codec.clock_rate,
+                    config: asc,
+                }),
+                None,
+            )
         } else {
-            Some(AudioCodecConfig::Opus {
-                channels: codec.channels.map(|c| c.clamp(1, 2) as u16).unwrap_or(1),
-                sample_rate: 48000,
-            })
-        };
-        let transcoder = if is_aac {
-            None
-        } else {
-            crate::audio::AudioTranscoder::new(&codec).ok()
+            // G.711 (PCMA/PCMU): transcode to AAC-LC. Frigate plays recordings
+            // via nginx-vod HLS (MPEG-TS), which cannot carry Opus; AAC is the
+            // codec standard Frigate records with (`preset-record-generic-audio-aac`).
+            let enc = crate::audio::G711ToAacEncoder::new(&codec);
+            let cfg = AudioCodecConfig::Aac {
+                channels: enc.channels(),
+                sample_rate: enc.sample_rate(),
+                config: enc.asc().to_vec(),
+            };
+            (Some(cfg), Some(enc))
         };
         Self {
             config,
             samples: Vec::with_capacity(128),
             clock_rate: codec.clock_rate.max(1),
             last_rtp_ts: None,
-            transcoder,
+            aac_transcoder,
             is_aac,
         }
     }
 
     fn push(&mut self, packet: &crate::core::RtpPacket) {
-        let mut opus_scratch: Vec<crate::core::RtpPacket> = Vec::with_capacity(4);
-        if let Some(tc) = self.transcoder.as_mut() {
-            tc.process_packet_into(packet, &mut opus_scratch);
-            for op in &opus_scratch {
-                let payload = op.payload();
-                if payload.is_empty() {
-                    continue;
-                }
-                self.samples.push(AudioSample {
-                    duration: 960,
-                    data: payload.to_vec(),
-                });
-            }
+        if let Some(tc) = self.aac_transcoder.as_mut() {
+            tc.process_packet_into(packet, &mut self.samples);
         } else if self.is_aac {
             let frame = crate::mp4::extract_aac_frame(packet.payload());
             if frame.is_empty() {
@@ -1053,18 +1049,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_audio_capture_buf_pcma_produces_opus() {
-        // PCMA 8kHz mono track -> Opus transcoding path.
+    fn test_audio_capture_buf_pcma_produces_aac() {
+        // PCMA 8kHz mono track -> AAC-LC transcoding path. Frigate plays
+        // recordings via nginx-vod HLS (MPEG-TS), which cannot carry Opus, so
+        // the recording track is AAC (matching `preset-record-generic-audio-aac`).
         let codec = crate::core::Codec::new_pcma();
         let mut buf = AudioCaptureBuf::new(codec);
-        assert!(matches!(buf.config, Some(AudioCodecConfig::Opus { .. })));
+        assert!(matches!(buf.config, Some(AudioCodecConfig::Aac { .. })));
 
-        // 20ms of PCMA = 160 bytes; marker bit set.
-        let pkt = crate::core::RtpPacket::create(8, 1, 0, 1234, true, &[0xD5; 160]);
-        buf.push(&pkt);
+        // Streaming AAC emits frames two frames (2048 samples) behind the input,
+        // so push ~600ms of 20ms PCMA packets to get access units out.
+        for seq in 0..30u16 {
+            let pkt = crate::core::RtpPacket::create(8, seq, seq as u32 * 160, 1234, true, &[0xD5; 160]);
+            buf.push(&pkt);
+        }
         let drained = buf.drain();
-        assert!(!drained.is_empty(), "PCMA push must yield Opus samples");
-        assert!(drained.iter().all(|s| s.duration == 960));
+        assert!(!drained.is_empty(), "PCMA push must yield AAC samples");
+        assert!(drained.iter().all(|s| s.duration == 1024));
         // Buffer is empty after drain.
         assert!(buf.drain().is_empty());
     }
