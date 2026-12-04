@@ -270,12 +270,14 @@ impl Stream {
 
     /// Get or dynamically spawn a shared in-process Opus transcoding track
     pub async fn get_or_create_opus_track(&self) -> Option<Arc<Track>> {
-        // 1. If this stream already has a native WebRTC audio track (OPUS, PCMA, PCMU), return it directly without transcoding
+        // 1. If this stream already has a native OPUS WebRTC audio track, return it
+        // directly without transcoding. G.711 (PCMA/PCMU) sources are transcoded to
+        // Opus below so WebRTC always negotiates Opus (universally browser-supported).
         let tracks = self.tracks.read().await;
         for t in tracks.iter() {
             if t.kind == MediaKind::Audio {
                 let name = t.codec.name.to_uppercase();
-                if name.contains("OPUS") || name.contains("PCMA") || name.contains("PCMU") {
+                if name.contains("OPUS") {
                     return Some(Arc::clone(t));
                 }
             }

@@ -88,22 +88,19 @@ impl RustRtcSession {
         let is_pcma = source_audio_codec.as_deref().is_some_and(|c| c.contains("PCMA"));
         let is_pcmu = source_audio_codec.as_deref().is_some_and(|c| c.contains("PCMU"));
 
+        // Negotiate Opus for WebRTC audio regardless of the source codec. G.711
+        // (PCMA/PCMU) is transcoded to Opus because Opus is universally supported
+        // by browsers, whereas G.711 passthrough falls silent when the browser's
+        // SDP offer omits G.711 (Frigate's MSE client never negotiates it). This
+        // matches go2rtc and the WebRTC path already proven for AAC sources.
         let (negotiated_audio_pt, audio_codec_name, audio_clock_rate, audio_channels, audio_fmtp) =
-            if is_pcma {
+            if is_pcma || is_pcmu {
                 (
-                    super::find_negotiated_audio_pt(offer_sdp, 8),
-                    "PCMA".to_string(),
-                    8000,
+                    super::find_negotiated_audio_pt(offer_sdp, 111),
+                    "opus".to_string(),
+                    48000,
                     1,
-                    None,
-                )
-            } else if is_pcmu {
-                (
-                    super::find_negotiated_audio_pt(offer_sdp, 0),
-                    "PCMU".to_string(),
-                    8000,
-                    1,
-                    None,
+                    Some("minptime=10;useinbandfec=1".to_string()),
                 )
             } else {
                 (
