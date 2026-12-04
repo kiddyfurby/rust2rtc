@@ -1622,7 +1622,13 @@ async fn handle_ws(socket: WebSocket, query: StreamsQuery, state: AppState) {
                     };
                     let client_codecs_str = client_codecs.join(",");
 
-                    let allow_audio = has_audio && (client_codecs_str.contains("mp4a") || client_codecs_str.contains("opus"));
+                    // Deliver audio over MSE whenever the source has an audio track we can carry
+                    // (AAC remux, or PCMA/PCMU -> Opus transcode). Declaring opus/mp4a in the MSE
+                    // mime lets the browser create an audio SourceBuffer. We default to sending
+                    // audio because Frigate's MSE client only requests video codecs for PCMA
+                    // sources (it never negotiates opus), which previously left MSE audio silent.
+                    // WebRTC and recordings are unaffected (separate paths).
+                    let allow_audio = has_audio;
                     let copy_audio = has_aac && allow_audio;
                     let transcode_audio = !has_aac && allow_audio;
 
