@@ -1997,22 +1997,30 @@ async fn api_sip_call_handler(
     State(state): State<AppState>,
     Query(query): Query<SipCallQuery>,
 ) -> impl IntoResponse {
-    match state.sip.trigger_call(&query.stream, query.dest.as_deref()).await {
-        Ok(_) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "calling",
-                "stream": query.stream,
-                "dest": query.dest,
-            })),
-        ),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": e.to_string(),
-            })),
-        ),
-    }
+    // Spawn the outbound call so its lifetime — and the SIP INVITE wait loop
+    // that ACKs final responses — is independent of this HTTP request. If the
+    // client disconnects (e.g. `curl --max-time` fires before the 30s ring
+    // window), the handler future is cancelled; without detaching, the wait
+    // loop is dropped mid-flight, its `pending_responses` entry leaks, and the
+    // panel's final response (e.g. 487 after a CANCEL) is routed to a dead
+    // channel and never ACKed. The UAS then retransmits that final response
+    // forever and rejects the next INVITE with 503, wedging the panel.
+    let sip = Arc::clone(&state.sip);
+    let stream = query.stream.clone();
+    let dest = query.dest.clone();
+    tokio::spawn(async move {
+        if let Err(e) = sip.trigger_call(&stream, dest.as_deref()).await {
+            tracing::warn!(stream = %stream, "Outbound SIP call failed: {}", e);
+        }
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "calling",
+            "stream": query.stream,
+            "dest": query.dest,
+        })),
+    )
 }
 
 async fn api_sip_accounts_handler(
