@@ -90,6 +90,24 @@ pub struct SipAccountConfig {
     pub max_call_duration_secs: Option<u64>,
 }
 
+/// An outbound INVITE that has been sent but not yet answered. Tracked so that
+/// a hangup can CANCEL it, and so a late final response can still be ACKed after
+/// the originate wait loop has exited. Without this the UAS retransmits its final
+/// response forever waiting for an ACK that never comes, wedging the device in
+/// "terminating".
+#[derive(Clone)]
+struct PendingCall {
+    call_id: String,
+    target_addr: SocketAddr,
+    to_uri: String,
+    from_uri: String,
+    branch: String,
+    seq: u32,
+    local_ip: String,
+    local_sip_port: u16,
+    local_tag: String,
+}
+
 pub struct SipCameraAccount {
     pub config: SipAccountConfig,
     pub socket: Arc<UdpSocket>,
@@ -99,6 +117,7 @@ pub struct SipCameraAccount {
     active_calls: Arc<Mutex<HashMap<String, SipCallSession>>>,
     talk_arbiter: Arc<TalkArbiter>,
     pending_responses: Arc<Mutex<HashMap<String, mpsc::Sender<SipMessage>>>>,
+    pending_calls: Arc<Mutex<HashMap<String, PendingCall>>>,
     used_extensions: Arc<Mutex<HashSet<String>>>,
     current_extension: Mutex<String>,
     registered: AtomicBool,
@@ -142,6 +161,7 @@ impl SipCameraAccount {
             active_calls: Arc::new(Mutex::new(HashMap::new())),
             talk_arbiter,
             pending_responses: Arc::new(Mutex::new(HashMap::new())),
+            pending_calls: Arc::new(Mutex::new(HashMap::new())),
             used_extensions,
             current_extension: Mutex::new(initial_ext),
             registered: AtomicBool::new(false),
@@ -368,13 +388,39 @@ impl SipCameraAccount {
         Ok(())
     }
 
+    /// Send a SIP CANCEL for a ringing (unanswered) outbound call leg.
+    async fn send_cancel(&self, pc: &PendingCall) -> Result<()> {
+        let mut cancel = SipMessage::new_request(SipMethod::Cancel, &pc.to_uri);
+        cancel.set_header(
+            "Via",
+            &format!("SIP/2.0/UDP {}:{};branch={}", pc.local_ip, pc.local_sip_port, pc.branch),
+        );
+        cancel.set_header(
+            "From",
+            &format!(r#""{}" <{}>;tag={}"#, self.config.display_name, pc.from_uri, pc.local_tag),
+        );
+        // RFC 3261 §9: the CANCEL To header mirrors the INVITE To. Transaction
+        // matching uses Call-ID + From tag + top Via branch, so no To tag is
+        // required here.
+        cancel.set_header("To", &pc.to_uri);
+        cancel.set_header("Call-ID", &pc.call_id);
+        cancel.set_header("CSeq", &format!("{} CANCEL", pc.seq));
+        cancel.set_header("Max-Forwards", "70");
+        cancel.set_header("User-Agent", "rust2rtc");
+        self.socket.send_to(cancel.serialize().as_bytes(), pc.target_addr).await?;
+        Ok(())
+    }
+
     /// Hang up active SIP call(s) on this account and send SIP BYE to peer(s).
     /// When `call_id` is `Some`, only that call is terminated; when `None`, all calls are terminated.
     pub async fn hangup(&self, call_id: Option<&str>) -> Result<()> {
         if let Some(cid) = call_id {
+            let cid = cid.to_string();
+
+            // 1. Answered call -> send BYE.
             let removed = {
                 let mut active = self.active_calls.lock().await;
-                active.remove(cid)
+                active.remove(&cid)
             };
             if let Some(mut session) = removed {
                 if let Some(ref dialog) = session.dialog {
@@ -382,24 +428,43 @@ impl SipCameraAccount {
                 }
                 session.stop().await;
                 info!(stream = %self.config.stream_name, call_id = %cid, "Active SIP call hung up");
+                return Ok(());
+            }
+
+            // 2. Ringing (unanswered) call -> send CANCEL.
+            let pending = {
+                let mut pending = self.pending_calls.lock().await;
+                pending.remove(&cid)
+            };
+            if let Some(pc) = pending {
+                let _ = self.send_cancel(&pc).await;
+                info!(stream = %self.config.stream_name, call_id = %cid, "Ringing SIP call cancelled");
             }
             return Ok(());
         }
 
+        // Hang up everything: answered calls (BYE) and ringing calls (CANCEL).
         let drained: Vec<SipCallSession> = {
             let mut active = self.active_calls.lock().await;
             active.drain().map(|(_, s)| s).collect()
         };
-        let count = drained.len();
+        let drained_pending: Vec<PendingCall> = {
+            let mut pending = self.pending_calls.lock().await;
+            pending.drain().map(|(_, p)| p).collect()
+        };
+        let count = drained.len() + drained_pending.len();
         for mut session in drained {
             if let Some(ref dialog) = session.dialog {
                 let _ = self.send_bye(dialog).await;
             }
             session.stop().await;
         }
-        self.talk_arbiter.release_all().await;
+        for pc in &drained_pending {
+            let _ = self.send_cancel(pc).await;
+        }
         if count > 0 {
-            info!(stream = %self.config.stream_name, count = count, "All active SIP calls hung up");
+            self.talk_arbiter.release_all().await;
+            info!(stream = %self.config.stream_name, count = count, "All SIP calls hung up");
         }
         Ok(())
     }
@@ -690,11 +755,62 @@ impl SipCameraAccount {
     async fn handle_message(self: &Arc<Self>, msg: SipMessage, peer_addr: SocketAddr) -> Result<()> {
         if msg.is_response {
             debug!(code = ?msg.status_code, "Received SIP response");
-            if let Some(call_id) = msg.get_header("call-id") {
+            let call_id = msg.get_header("call-id").map(|s| s.trim().to_string());
+
+            // Route to a live originate wait loop if one is still listening.
+            if let Some(ref cid) = call_id {
                 let pending = self.pending_responses.lock().await;
-                if let Some(tx) = pending.get(call_id.trim()) {
+                if let Some(tx) = pending.get(cid.as_str()) {
                     let _ = tx.send(msg).await;
                     return Ok(());
+                }
+            }
+
+            // No wait loop is listening (it already exited, e.g. on ring
+            // timeout). If this is a final response to an INVITE we sent, ACK
+            // it so the UAS stops retransmitting and does not get wedged in
+            // "terminating".
+            if let Some(cid) = call_id {
+                let pc = {
+                    let pending = self.pending_calls.lock().await;
+                    pending.get(cid.as_str()).cloned()
+                };
+                if let Some(pc) = pc {
+                    let is_invite_final = msg
+                        .get_cseq()
+                        .map(|(_, m)| m.eq_ignore_ascii_case("INVITE"))
+                        .unwrap_or(false);
+                    let code = msg.status_code.unwrap_or(0);
+                    if is_invite_final && code >= 300 {
+                        let to_hdr =
+                            msg.get_header("to").unwrap_or(pc.to_uri.as_str()).to_string();
+                        let mut ack = SipMessage::new_request(SipMethod::Ack, &pc.to_uri);
+                        ack.set_header(
+                            "Via",
+                            &format!("SIP/2.0/UDP {}:{};branch={}", pc.local_ip, pc.local_sip_port, pc.branch),
+                        );
+                        ack.set_header(
+                            "From",
+                            &format!(
+                                r#""{}" <{}>;tag={}"#,
+                                self.config.display_name,
+                                pc.from_uri,
+                                pc.local_tag
+                            ),
+                        );
+                        ack.set_header("To", &to_hdr);
+                        ack.set_header("Call-ID", &pc.call_id);
+                        ack.set_header("CSeq", &format!("{} ACK", pc.seq));
+                        ack.set_header("Max-Forwards", "70");
+                        ack.set_header("User-Agent", "rust2rtc");
+                        let _ = self.socket.send_to(ack.serialize().as_bytes(), pc.target_addr).await;
+                        self.pending_calls.lock().await.remove(cid.as_str());
+                        debug!(
+                            call_id = %cid,
+                            code = code,
+                            "ACKed late INVITE final response"
+                        );
+                    }
                 }
             }
             return Ok(());
@@ -1467,6 +1583,21 @@ impl SipCameraAccount {
                 continue;
             }
 
+            self.pending_calls.lock().await.insert(
+                call_id.clone(),
+                PendingCall {
+                    call_id: call_id.clone(),
+                    target_addr,
+                    to_uri: to_uri.clone(),
+                    from_uri: from_uri.clone(),
+                    branch: branch.clone(),
+                    seq,
+                    local_ip: leg_local_ip.clone(),
+                    local_sip_port,
+                    local_tag: local_tag.clone(),
+                },
+            );
+
             legs.push(ConfLeg {
                 target_addr,
                 local_ip: leg_local_ip,
@@ -1557,7 +1688,12 @@ impl SipCameraAccount {
                         continue;
                     }
 
-                    if code == 200 {
+                    if code == 200
+                        && msg
+                            .get_cseq()
+                            .map(|(_, m)| m.eq_ignore_ascii_case("INVITE"))
+                            .unwrap_or(false)
+                    {
                         let contact_hdr = msg.get_header("contact");
                         let request_uri = contact_hdr
                             .map(|c| extract_uri_and_tag(c).0)
@@ -1655,6 +1791,7 @@ impl SipCameraAccount {
                                 };
                                 session.set_dialog(dialog);
                                 self.active_calls.lock().await.insert(leg.call_id.clone(), session);
+                                self.pending_calls.lock().await.remove(leg.call_id.as_str());
                                 info!(
                                     target = %leg.target_addr,
                                     to = %leg.to_uri,
@@ -1751,6 +1888,7 @@ impl SipCameraAccount {
                         non2xx_ack.set_header("Max-Forwards", "70");
                         non2xx_ack.set_header("User-Agent", "rust2rtc");
                         let _ = self.socket.send_to(non2xx_ack.serialize().as_bytes(), leg.target_addr).await;
+                        self.pending_calls.lock().await.remove(leg.call_id.as_str());
                         leg.state = LegState::Failed;
                     }
                 }
@@ -1914,6 +2052,21 @@ impl SipCameraAccount {
                 continue;
             }
 
+            self.pending_calls.lock().await.insert(
+                call_id.clone(),
+                PendingCall {
+                    call_id: call_id.clone(),
+                    target_addr,
+                    to_uri: to_uri.clone(),
+                    from_uri: from_uri.clone(),
+                    branch: branch.clone(),
+                    seq,
+                    local_ip: leg_local_ip.clone(),
+                    local_sip_port,
+                    local_tag: self.local_tag.clone(),
+                },
+            );
+
             legs.push(DialLeg {
                 target_addr,
                 local_ip: leg_local_ip,
@@ -1951,7 +2104,12 @@ impl SipCameraAccount {
                                 debug!(target = %leg.target_addr, code = code, "Received SIP response on outbound leg");
                                 if code == 180 || code == 183 {
                                     info!(target = %leg.target_addr, "Intercom screen is ringing (180/183)...");
-                                } else if code == 200 {
+                                } else if code == 200
+                                    && msg
+                                        .get_cseq()
+                                        .map(|(_, m)| m.eq_ignore_ascii_case("INVITE"))
+                                        .unwrap_or(false)
+                                {
                                     info!(target = %leg.target_addr, "Intercom answered! Winning call leg selected.");
                                     winner = Some((idx, msg));
                                     break;
@@ -1968,6 +2126,7 @@ impl SipCameraAccount {
                                     non2xx_ack.set_header("Max-Forwards", "70");
                                     non2xx_ack.set_header("User-Agent", "rust2rtc");
                                     let _ = self.socket.send_to(non2xx_ack.serialize().as_bytes(), leg.target_addr).await;
+                                    self.pending_calls.lock().await.remove(leg.call_id.as_str());
                                 }
                             }
                         }
@@ -1981,6 +2140,7 @@ impl SipCameraAccount {
 
         if let Some((w_idx, resp)) = winner {
             let winning_leg = &legs[w_idx];
+            self.pending_calls.lock().await.remove(winning_leg.call_id.as_str());
 
             // 1. Send ACK to winning target
             let mut ack = SipMessage::new_request(SipMethod::Ack, &winning_leg.to_uri);
@@ -2498,6 +2658,139 @@ mod tests {
         assert!(ci1 && sdp1 && ack1 && bye1, "Panel 1 should get Call-Info auto-answer, L16/ptime:10/MJPEG SDP, pass 401 auth ACK, and receive preview BYE");
         assert!(ci2 && sdp2 && ack2 && bye2, "Panel 2 should get Call-Info auto-answer, L16/ptime:10/MJPEG SDP, ACK, and receive preview BYE");
 
+        run_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_hangup_during_ringing_cancels_and_acks_final_response() {
+        let stream = Arc::new(Stream::new(
+            "kitchen".to_string(),
+            vec!["rtsp://127.0.0.1:8554/kitchen".to_string()],
+        ));
+        let ffmpeg = Arc::new(FfmpegManager::new("ffmpeg".into(), "".into(), None, HashMap::new()));
+        let used_ext = Arc::new(Mutex::new(HashSet::new()));
+
+        let panel_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let panel_addr = panel_sock.local_addr().unwrap();
+
+        let cfg = SipAccountConfig {
+            stream_name: "kitchen".to_string(),
+            server: panel_addr.to_string(),
+            domain: "127.0.0.1".to_string(),
+            extension: "105".to_string(),
+            auth_user: "camera_kitchen".to_string(),
+            password: "pw".to_string(),
+            display_name: "Camera kitchen".to_string(),
+            ring_group: None,
+            auto_answer: false,
+            local_ip: "127.0.0.1".to_string(),
+            ha_client: None,
+            max_call_duration_secs: None,
+        };
+        let account =
+            Arc::new(SipCameraAccount::new(cfg, stream, 8554, ffmpeg, used_ext).await.unwrap());
+
+        // Start the account UDP listener so responses are dispatched.
+        let acc_runner = Arc::clone(&account);
+        let run_handle = tokio::spawn(async move {
+            let _ = acc_runner.run().await;
+        });
+
+        // Mock panel: 180 Ringing to INVITE, then on CANCEL reply 200 OK and a
+        // 486 Busy Here final response to the INVITE (which must be ACKed so the
+        // UAS is not wedged in "terminating").
+        let panel_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            let mut saw_cancel = false;
+            let mut saw_ack = false;
+            let mut sent_final = false;
+            let mut to_with_tag = String::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let rem = deadline - tokio::time::Instant::now();
+                let Ok(Ok((n, peer))) =
+                    tokio::time::timeout(rem, panel_sock.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let Ok(msg) = SipMessage::parse(&raw) else { continue };
+                match msg.method {
+                    Some(SipMethod::Invite) => {
+                        to_with_tag =
+                            format!("{};tag=panel-tag", msg.get_header("to").unwrap_or(""));
+                        let mut ring = SipMessage::new_response(180, "Ringing");
+                        ring.set_header("Via", msg.get_header("via").unwrap_or(""));
+                        ring.set_header("From", msg.get_header("from").unwrap_or(""));
+                        ring.set_header("To", &to_with_tag);
+                        ring.set_header("Call-ID", msg.get_header("call-id").unwrap_or(""));
+                        ring.set_header("CSeq", msg.get_header("cseq").unwrap_or(""));
+                        let _ = panel_sock.send_to(ring.serialize().as_bytes(), peer).await;
+                    }
+                    Some(SipMethod::Cancel) => {
+                        saw_cancel = true;
+                        let mut ok = SipMessage::new_response(200, "OK");
+                        ok.set_header("Via", msg.get_header("via").unwrap_or(""));
+                        ok.set_header("From", msg.get_header("from").unwrap_or(""));
+                        ok.set_header("To", msg.get_header("to").unwrap_or(""));
+                        ok.set_header("Call-ID", msg.get_header("call-id").unwrap_or(""));
+                        ok.set_header("CSeq", msg.get_header("cseq").unwrap_or(""));
+                        let _ = panel_sock.send_to(ok.serialize().as_bytes(), peer).await;
+
+                        if !sent_final {
+                            sent_final = true;
+                            let seq = msg
+                                .get_header("cseq")
+                                .unwrap_or("1")
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or("1");
+                            let mut busy = SipMessage::new_response(486, "Busy Here");
+                            busy.set_header("Via", msg.get_header("via").unwrap_or(""));
+                            busy.set_header("From", msg.get_header("from").unwrap_or(""));
+                            busy.set_header("To", &to_with_tag);
+                            busy.set_header("Call-ID", msg.get_header("call-id").unwrap_or(""));
+                            busy.set_header("CSeq", &format!("{} INVITE", seq));
+                            let _ = panel_sock.send_to(busy.serialize().as_bytes(), peer).await;
+                        }
+                    }
+                    Some(SipMethod::Ack) => {
+                        saw_ack = true;
+                    }
+                    _ => {}
+                }
+                if saw_cancel && saw_ack {
+                    break;
+                }
+            }
+            (saw_cancel, saw_ack)
+        });
+
+        // Place the outbound call (rings the panel).
+        let acct = Arc::clone(&account);
+        let call_handle = tokio::spawn(async move {
+            let _ = acct
+                .trigger_outbound_call(&format!("sip:105@{}", panel_addr))
+                .await;
+        });
+
+        // Let the INVITE reach the panel and the 180 come back.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Hang up while the panel is still ringing.
+        account.hangup(None).await.unwrap();
+
+        let (saw_cancel, saw_ack) = panel_task.await.unwrap();
+        assert!(
+            saw_cancel,
+            "Panel should receive CANCEL when hung up during ringing"
+        );
+        assert!(
+            saw_ack,
+            "rust2rtc should ACK the late 486 final response so the UAS is not wedged"
+        );
+
+        call_handle.abort();
         run_handle.abort();
     }
 }
