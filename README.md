@@ -51,17 +51,57 @@ RTSP / Baichuan ─────► rust2rtc ─► RTSP relay (:8554)
 
 ## Performance
 
-| Metric | go2rtc | rust2rtc |
+**Headline savings on a 10-camera box:** idle RAM 3.6× smaller, recording RAM cut 91% (39 MB vs ~420 MB for 14 streams), gateway RSS 83% smaller with GOP cache off (40 MB vs 243 MB), and zero GC pauses — while keeping the original RTSP keyframes intact for exact segment stitching.
+
+Measured on an **Orange Pi 5 Plus** (Rockchip RK3588: 4× Cortex-A76 + 4× Cortex-A55, 8 GB RAM), Debian GNU/Linux 13 (trixie), aarch64, Linux 6.x, static musl build. Idle figures are a clean config (no streams, no SIP) sampled over 5 s from `/proc/<pid>/statm` and `/proc/<pid>/stat`; production figures are the live deployment (10 cameras, 21 sources, SIP intercom, in-process recording).
+
+| Metric | go2rtc 1.9.4 | rust2rtc 0.10.8 |
 | :--- | :---: | :---: |
-| Idle memory (RSS) | ~40–80 MB | **~4.5 MB** |
-| Recording (per camera) | external FFmpeg, ~25–38 MB | **in-process + ~1.5 MB shim** |
-| Idle CPU | ~0.5–2.0% | **~0.0%** |
-| Garbage collection pauses | periodic | **none** |
-| Audio transcoding | FFmpeg subprocess | **in-process, deduplicated** |
+| Idle memory (RSS), no streams | **15.0 MB** (7 threads) | **4.2 MB** (9 threads) — **3.6× smaller** |
+| Idle memory with SIP intercom enabled | n/a (not supported) | **5.1 MB** (4 threads) |
+| Recording, 14 streams | **~420 MB** (14 external FFmpeg procs) | **35 MB** (14 in-process shims) — **92% cut** |
+| Gateway memory, all streams (GOP cache off) | ~15 MB | **40 MB** (audio transcode, MSE/WebRTC fan-out) |
+| Total pipeline, 10 cams (GOP cache off) | **~564 MB** | **222 MB** — saves **342 MB (61%)** |
+
+*go2rtc 1.9.4 is the upstream binary (linux/arm64); rust2rtc is the static musl aarch64 build deployed as Frigate's `go2rtc`/`ffmpeg` shim. The shared FFmpeg detect pool uses the RK3588 VPU (rkmpp) + RGA and is identical for both since Frigate spawns it in both cases. The production rust2rtc figure includes SIP intercom registration, in-process MP4 recording, and WebRTC/MSE audio transcoding for all cameras.*
+
+**Why in-process recording is better:** rust2rtc is the RTSP client, so it sees the camera's original stream once — the exact keyframe boundaries, timestamps, and SPS/PPS the camera sent. Its recorder writes MP4 segments directly from those RTP frames with no re-encode and no re-demux round-trip through `ffmpeg`. An external-FFmpeg recorder has to receive the same stream over a second RTSP pull, re-demux it, and re-cut on segment boundaries, which can shift keyframe alignment, drop parameter sets across segment seams, and inflate RSS (~25–38 MB per camera). Because rust2rtc keeps the original RTSP keyframe data end-to-end, every recording segment starts on a true camera keyframe with intact SPS/PPS, so playback and Frigate's segment stitching are exact.
 
 *Measured on macOS (arm64) and Linux (aarch64) with a multi-camera configuration.*
 
 ## Quick start
+
+- **Dashboard**: <http://localhost:1984>
+- **RTSP relay**: `rtsp://localhost:8554/<stream>`
+- **WebRTC WHEP**: `POST /api/webrtc?src=<stream>`
+- **Snapshot**: `GET /api/frame.jpeg?src=<stream>`
+
+Run it:
+
+```bash
+./rust2rtc
+```
+
+## Build
+
+Requires Rust 1.85+ (edition 2024). FFmpeg on `PATH` is optional and only needed for on-demand transcoding.
+
+```bash
+git clone https://github.com/kiddyfurby/rust2rtc.git
+cd rust2rtc
+
+just mac          # macOS arm64
+just linux-amd64  # static Linux x86_64
+just linux-arm64  # static Linux ARM64
+```
+
+Run the freshly built binary:
+
+```bash
+./target/release/rust2rtc
+```
+
+## Install
 
 ### Download a prebuilt binary
 
@@ -79,31 +119,7 @@ chmod +x rust2rtc && ./rust2rtc
 
 macOS builds are on the [Releases](https://github.com/kiddyfurby/rust2rtc/releases/latest) page.
 
-### Build from source
-
-Requires Rust 1.85+ (edition 2024). FFmpeg on `PATH` is optional and only needed for on-demand transcoding.
-
-```bash
-git clone https://github.com/kiddyfurby/rust2rtc.git
-cd rust2rtc
-
-just mac          # macOS arm64
-just linux-amd64  # static Linux x86_64
-just linux-arm64  # static Linux ARM64
-```
-
-Run it:
-
-```bash
-./target/release/rust2rtc
-```
-
-- **Dashboard**: <http://localhost:1984>
-- **RTSP relay**: `rtsp://localhost:8554/<stream>`
-- **WebRTC WHEP**: `POST /api/webrtc?src=<stream>`
-- **Snapshot**: `GET /api/frame.jpeg?src=<stream>`
-
-## Drop-in for Frigate
+### Drop-in for Frigate
 
 Already using Frigate? Swap in `rust2rtc` and keep your existing setup.
 
@@ -116,7 +132,9 @@ Already using Frigate? Swap in `rust2rtc` and keep your existing setup.
 
 2. Restart Frigate. Its s6 runner launches `rust2rtc` exactly like `go2rtc`.
 
-**Optional: zero-FFmpeg recording.** Symlink the binary as Frigate's `ffmpeg` to record in-process and cut per-camera recording RAM by ~93%:
+### Zero-FFmpeg recording (optional)
+
+Symlink the binary as Frigate's `ffmpeg` to record in-process and cut per-camera recording RAM by ~93%:
 
 ```bash
 mkdir -p /path/to/frigate/config/ffmpeg/bin
