@@ -9,6 +9,8 @@ pub struct Config {
     #[serde(default)]
     pub worker_threads: Option<usize>,
     #[serde(default)]
+    pub gop_cache: Option<bool>,
+    #[serde(default)]
     pub streams: HashMap<String, StreamConfig>,
     #[serde(default)]
     pub api: ApiConfig,
@@ -260,6 +262,11 @@ pub struct StreamDetailedConfig {
     /// 50s idle stop.
     #[serde(default)]
     pub keep_warm_secs: Option<u64>,
+    /// Enable the per-track GOP cache (recent keyframe + following P-frames)
+    /// used for instant first-frame replay to new WebRTC/MSE/RTSP/SIP
+    /// consumers. When omitted, inherits global `gop_cache` (which defaults to true).
+    #[serde(default)]
+    pub gop_cache: Option<bool>,
 }
 
 impl StreamConfig {
@@ -277,6 +284,23 @@ impl StreamConfig {
             StreamConfig::Detailed(d) => d.keep_warm_secs,
             _ => None,
         }
+    }
+
+    /// Explicit per-stream GOP cache override (`None` inherits global `gop_cache`, which defaults to true).
+    pub fn gop_cache(&self) -> Option<bool> {
+        match self {
+            StreamConfig::Detailed(d) => d.gop_cache,
+            _ => None,
+        }
+    }
+}
+
+impl Config {
+    /// Global GOP cache default. When set in the top-level config, it
+    /// overrides the per-stream default for streams that don't specify
+    /// `gop_cache` explicitly. Defaults to true.
+    pub fn global_gop_cache(&self) -> bool {
+        self.gop_cache.unwrap_or(true)
     }
 }
 
@@ -363,6 +387,9 @@ impl Config {
     pub fn merge(&mut self, other: Config) {
         if other.worker_threads.is_some() {
             self.worker_threads = other.worker_threads;
+        }
+        if other.gop_cache.is_some() {
+            self.gop_cache = other.gop_cache;
         }
         for (name, stream) in other.streams {
             self.streams.insert(name, stream);
@@ -558,5 +585,53 @@ doorbells:
         assert!(db.conference);
         assert_eq!(db.preview_timeout_secs, 30);
         assert_eq!(db.cooldown_seconds, 15);
+    }
+
+    #[test]
+    fn test_gop_cache_global_and_per_stream_override() {
+        assert!(Config::default().global_gop_cache());
+
+        let yaml_global_off = r#"
+gop_cache: false
+streams:
+  short: "rtsp://198.51.100.10/stream"
+  inherit_detailed:
+    sources: ["rtsp://198.51.100.11/stream"]
+  doorbell:
+    sources: ["rtsp://198.51.100.12/stream"]
+    gop_cache: true
+"#;
+        let loaded: Config = serde_yaml::from_str(yaml_global_off).unwrap();
+        let mut cfg = Config::default();
+        cfg.merge(loaded);
+
+        assert!(!cfg.global_gop_cache());
+        let resolve = |name: &str| {
+            cfg.streams
+                .get(name)
+                .unwrap()
+                .gop_cache()
+                .unwrap_or_else(|| cfg.global_gop_cache())
+        };
+        assert!(!resolve("short"));
+        assert!(!resolve("inherit_detailed"));
+        assert!(resolve("doorbell"));
+
+        let yaml_global_on = r#"
+streams:
+  cam_off:
+    sources: ["rtsp://198.51.100.13/stream"]
+    gop_cache: false
+"#;
+        let loaded2: Config = serde_yaml::from_str(yaml_global_on).unwrap();
+        let mut cfg2 = Config::default();
+        cfg2.merge(loaded2);
+        assert!(cfg2.global_gop_cache());
+        assert!(!cfg2
+            .streams
+            .get("cam_off")
+            .unwrap()
+            .gop_cache()
+            .unwrap_or_else(|| cfg2.global_gop_cache()));
     }
 }

@@ -78,6 +78,8 @@ pub struct Stream {
     /// hot so SIP calls get an instant keyframe instead of a cold RTSP
     /// handshake with the camera.
     pub keep_warm_secs: u64,
+    /// Whether the per-track GOP cache is enabled for this stream.
+    pub gop_cache: bool,
     pub tracks: RwLock<Vec<Arc<Track>>>,
     track_count_tx: watch::Sender<usize>,
     pub producer: Mutex<Option<ActiveProducer>>,
@@ -125,15 +127,16 @@ fn select_primary_source(sources: &[String]) -> &String {
 
 impl Stream {
     pub fn new(name: String, sources: Vec<String>) -> Self {
-        Self::with_options(name, sources, 0)
+        Self::with_options(name, sources, 0, true)
     }
 
-    pub fn with_options(name: String, sources: Vec<String>, keep_warm_secs: u64) -> Self {
+    pub fn with_options(name: String, sources: Vec<String>, keep_warm_secs: u64, gop_cache: bool) -> Self {
         let (track_count_tx, _) = watch::channel(0);
         Self {
             name,
             sources,
             keep_warm_secs,
+            gop_cache,
             tracks: RwLock::new(Vec::new()),
             track_count_tx,
             producer: Mutex::new(None),
@@ -1382,17 +1385,23 @@ pub struct StreamInfo {
 
 pub struct StreamManager {
     streams: RwLock<HashMap<String, Arc<Stream>>>,
+    default_gop_cache: bool,
 }
 
 impl StreamManager {
     pub fn new() -> Self {
+        Self::with_default_gop_cache(true)
+    }
+
+    pub fn with_default_gop_cache(default_gop_cache: bool) -> Self {
         Self {
             streams: RwLock::new(HashMap::new()),
+            default_gop_cache,
         }
     }
 
     pub async fn add_configured_stream(&self, name: String, sources: Vec<String>) {
-        self.add_configured_stream_with_options(name, sources, 0).await
+        self.add_configured_stream_with_options(name, sources, 0, self.default_gop_cache).await
     }
 
     pub async fn add_configured_stream_with_options(
@@ -1400,12 +1409,23 @@ impl StreamManager {
         name: String,
         sources: Vec<String>,
         keep_warm_secs: u64,
+        gop_cache: bool,
     ) {
         let mut map = self.streams.write().await;
         map.insert(
             name.clone(),
-            Arc::new(Stream::with_options(name, sources, keep_warm_secs)),
+            Arc::new(Stream::with_options(name, sources, keep_warm_secs, gop_cache)),
         );
+    }
+
+    pub async fn add_configured_stream_full(
+        &self,
+        name: String,
+        sources: Vec<String>,
+        keep_warm_secs: u64,
+        gop_cache: bool,
+    ) {
+        self.add_configured_stream_with_options(name, sources, keep_warm_secs, gop_cache).await
     }
 
     pub async fn get(&self, name: &str) -> Option<Arc<Stream>> {
@@ -1418,7 +1438,12 @@ impl StreamManager {
         if let Some(stream) = map.get(name) {
             return Arc::clone(stream);
         }
-        let stream = Arc::new(Stream::new(name.to_string(), vec![]));
+        let stream = Arc::new(Stream::with_options(
+            name.to_string(),
+            vec![],
+            0,
+            self.default_gop_cache,
+        ));
         map.insert(name.to_string(), Arc::clone(&stream));
         stream
     }

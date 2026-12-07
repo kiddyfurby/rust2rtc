@@ -322,10 +322,11 @@ impl BaichuanClient {
                                     VideoCodec::H264 => (Codec::new_h264(), 96),
                                     VideoCodec::H265 => (Codec::new_h265(), 97),
                                 };
-                                let new_track = Arc::new(Track::new(
+                                let new_track = Arc::new(Track::new_with_gop(
                                     codec_cfg,
                                     MediaKind::Video,
                                     Track::DEFAULT_VIDEO_CAPACITY,
+                                    stream.gop_cache,
                                 ));
                                 publish_tracks(stream, &mut tracks, Arc::clone(&new_track)).await;
                                 info!(

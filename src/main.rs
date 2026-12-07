@@ -244,15 +244,16 @@ async fn async_main(config: Config) -> Result<()> {
         Err(e) => error!("FFmpeg check failed: {}. Ensure ffmpeg is in PATH", e),
     }
 
-    let stream_manager = Arc::new(StreamManager::new());
+    let stream_manager = Arc::new(StreamManager::with_default_gop_cache(config.global_gop_cache()));
 
     // Register configured streams
     for (name, stream_cfg) in &config.streams {
         let sources = stream_cfg.to_vec();
         let keep_warm_secs = stream_cfg.keep_warm_secs().unwrap_or(0);
-        info!(stream = %name, sources = ?sources, keep_warm_secs, "Registering stream");
+        let gop_cache = stream_cfg.gop_cache().unwrap_or_else(|| config.global_gop_cache());
+        info!(stream = %name, sources = ?sources, keep_warm_secs, gop_cache, "Registering stream");
         stream_manager
-            .add_configured_stream_with_options(name.clone(), sources, keep_warm_secs)
+            .add_configured_stream_with_options(name.clone(), sources, keep_warm_secs, gop_cache)
             .await;
     }
 

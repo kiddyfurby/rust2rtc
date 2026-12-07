@@ -157,7 +157,7 @@ impl RtspClient {
 
         let sdp_str = String::from_utf8_lossy(&sdp_body);
         let existing_tracks = stream.get_tracks().await;
-        let sdp_tracks = parse_sdp_tracks_with_control(&sdp_str, &content_base, &existing_tracks);
+        let sdp_tracks = parse_sdp_tracks_with_control(&sdp_str, &content_base, &existing_tracks, stream.gop_cache);
         if sdp_tracks.is_empty() {
             bail!("No supported media tracks found in camera SDP: {}", sdp_str);
         }
@@ -823,7 +823,7 @@ impl TrackDraft {
         }
     }
 
-    fn to_track_info(&self, content_base: &str, existing_tracks: &[Arc<Track>]) -> SdpTrackInfo {
+    fn to_track_info(&self, content_base: &str, existing_tracks: &[Arc<Track>], gop_enabled: bool) -> SdpTrackInfo {
         let codec = Codec {
             name: self.name.to_uppercase(),
             clock_rate: self.clock_rate,
@@ -845,7 +845,7 @@ impl TrackDraft {
             } else {
                 Track::DEFAULT_AUDIO_CAPACITY
             };
-            Arc::new(Track::new(codec, self.kind, cap))
+            Arc::new(Track::new_with_gop(codec, self.kind, cap, gop_enabled))
         };
 
         // Resolve track control URL
@@ -870,7 +870,7 @@ impl TrackDraft {
 }
 
 /// Parse SDP body and extract media tracks with their RTSP control URLs
-fn parse_sdp_tracks_with_control(sdp: &str, content_base: &str, existing_tracks: &[Arc<Track>]) -> Vec<SdpTrackInfo> {
+fn parse_sdp_tracks_with_control(sdp: &str, content_base: &str, existing_tracks: &[Arc<Track>], gop_enabled: bool) -> Vec<SdpTrackInfo> {
     let mut tracks = Vec::new();
     let mut current_draft: Option<TrackDraft> = None;
 
@@ -879,7 +879,7 @@ fn parse_sdp_tracks_with_control(sdp: &str, content_base: &str, existing_tracks:
         if let Some(m) = line.strip_prefix("m=") {
             if let Some(draft) = current_draft.take()
                 && !draft.is_sendonly {
-                    tracks.push(draft.to_track_info(content_base, existing_tracks));
+                    tracks.push(draft.to_track_info(content_base, existing_tracks, gop_enabled));
                 }
 
             let parts: Vec<&str> = m.split_whitespace().collect();
@@ -935,7 +935,7 @@ fn parse_sdp_tracks_with_control(sdp: &str, content_base: &str, existing_tracks:
 
     if let Some(draft) = current_draft.take()
         && !draft.is_sendonly {
-            tracks.push(draft.to_track_info(content_base, existing_tracks));
+            tracks.push(draft.to_track_info(content_base, existing_tracks, gop_enabled));
         }
 
     tracks
@@ -961,7 +961,7 @@ a=control:track1\r\n\
 m=application/TP-LINK 0 RTP/AVP smart/1/90000\r\n\
 a=control:track3\r\n";
 
-        let tracks = parse_sdp_tracks_with_control(sdp, "rtsp://198.51.100.100/stream1/", &[]);
+        let tracks = parse_sdp_tracks_with_control(sdp, "rtsp://198.51.100.100/stream1/", &[], true);
         assert_eq!(tracks.len(), 2, "Should only have 2 tracks (video and audio), ignoring application");
         assert_eq!(tracks[0].kind, MediaKind::Video);
         assert_eq!(tracks[0].track.codec.name, "H265");
@@ -981,7 +981,7 @@ a=control:track0\r\n";
         let existing_video = Arc::new(Track::new(Codec::new_h264(), MediaKind::Video, 100));
         let existing = vec![Arc::clone(&existing_video)];
 
-        let tracks = parse_sdp_tracks_with_control(sdp, "rtsp://198.51.100.100/stream1/", &existing);
+        let tracks = parse_sdp_tracks_with_control(sdp, "rtsp://198.51.100.100/stream1/", &existing, true);
         assert_eq!(tracks.len(), 1);
         assert!(Arc::ptr_eq(&tracks[0].track, &existing_video), "Must reuse the existing Track Arc reference");
     }

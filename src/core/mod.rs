@@ -242,6 +242,7 @@ pub struct Track {
     pub codec: Codec,
     pub kind: MediaKind,
     pub is_hevc: bool,
+    pub gop_enabled: bool,
     tx: broadcast::Sender<RtpPacket>,
     pub packets_total: Arc<AtomicU64>,
     pub bytes_total: Arc<AtomicU64>,
@@ -257,6 +258,10 @@ impl Track {
     pub const MAX_GOP_PACKETS: usize = 512;
 
     pub fn new(codec: Codec, kind: MediaKind, capacity: usize) -> Self {
+        Self::new_with_gop(codec, kind, capacity, true)
+    }
+
+    pub fn new_with_gop(codec: Codec, kind: MediaKind, capacity: usize, gop_enabled: bool) -> Self {
         let (tx, _) = broadcast::channel(capacity);
         let mut param_sets = ParamSets::default();
         let is_hevc = kind == MediaKind::Video
@@ -294,6 +299,7 @@ impl Track {
             param_sets: RwLock::new(param_sets),
             gop_cache: RwLock::new(GopCache::default()),
             gop_full: AtomicBool::new(false),
+            gop_enabled,
         }
     }
 
@@ -309,57 +315,59 @@ impl Track {
                 self.inspect_and_cache_params(&packet);
             }
 
-            let pkt_len = packet.raw.len();
-            if is_keyframe {
-                let mut gop = self.gop_cache.write().unwrap();
-                // A keyframe may be split across multiple RTP packets (multi-slice
-                // IDR, each slice as its own type-5 NAL, or FU-A fragments). All
-                // packets of the same access unit share an RTP timestamp, so only
-                // clear the cache on the first keyframe packet of a new access
-                // unit — otherwise each subsequent slice would wipe the earlier
-                // slices and the cached GOP replay would only contain the last
-                // slice, leaving the rest of the frame green for new consumers.
-                let is_new_access_unit = gop.keyframe_ts != Some(packet.timestamp);
-                if is_new_access_unit {
-                    gop.packets.clear();
-                    gop.bytes = 0;
-                    self.gop_full.store(false, Ordering::Relaxed);
-                    let ps = self.param_sets.read().unwrap();
-                    for (i, ps_pkt) in ps.rtp_packets.iter().enumerate() {
-                        // Align the param-set RTP timestamp with the keyframe. The cached
-                        // STAP-A keeps the timestamp from whenever the SPS/PPS first arrived
-                        // (possibly minutes ago); replaying it unchanged in front of a current
-                        // keyframe makes consumers see a huge RTP timestamp jump, which
-                        // ffmpeg-based consumers "fix" by duplicating frames to fill the gap.
-                        // The sequence numbers are re-based relative to the keyframe so the
-                        // replayed stream is contiguous; a sequence gap between the cached
-                        // param sets and the keyframe fragments makes consumers discard the
-                        // first keyframe and wait for the next GOP.
-                        let seq = packet.sequence_number.wrapping_sub(
-                            (ps.rtp_packets.len() - i) as u16,
-                        );
-                        let pkt = align_param_set(ps_pkt, packet.timestamp, seq);
-                        gop.bytes += pkt.raw.len();
-                        gop.packets.push(pkt);
-                    }
-                    gop.keyframe_ts = Some(packet.timestamp);
-                }
-                gop.bytes += pkt_len;
-                gop.packets.push(packet.clone());
-                gop.keyframe_end = gop.packets.len();
-            } else if !self.gop_full.load(Ordering::Relaxed) {
-                let mut gop = self.gop_cache.write().unwrap();
-                if !gop.packets.is_empty() {
-                    if gop.packets.len() < Self::MAX_GOP_PACKETS && gop.bytes + pkt_len <= Self::MAX_GOP_BYTES {
-                        let in_keyframe = gop.keyframe_ts == Some(packet.timestamp)
-                            && gop.keyframe_end == gop.packets.len();
-                        gop.bytes += pkt_len;
-                        gop.packets.push(packet.clone());
-                        if in_keyframe {
-                            gop.keyframe_end = gop.packets.len();
+            if self.gop_enabled {
+                let pkt_len = packet.raw.len();
+                if is_keyframe {
+                    let mut gop = self.gop_cache.write().unwrap();
+                    // A keyframe may be split across multiple RTP packets (multi-slice
+                    // IDR, each slice as its own type-5 NAL, or FU-A fragments). All
+                    // packets of the same access unit share an RTP timestamp, so only
+                    // clear the cache on the first keyframe packet of a new access
+                    // unit — otherwise each subsequent slice would wipe the earlier
+                    // slices and the cached GOP replay would only contain the last
+                    // slice, leaving the rest of the frame green for new consumers.
+                    let is_new_access_unit = gop.keyframe_ts != Some(packet.timestamp);
+                    if is_new_access_unit {
+                        gop.packets.clear();
+                        gop.bytes = 0;
+                        self.gop_full.store(false, Ordering::Relaxed);
+                        let ps = self.param_sets.read().unwrap();
+                        for (i, ps_pkt) in ps.rtp_packets.iter().enumerate() {
+                            // Align the param-set RTP timestamp with the keyframe. The cached
+                            // STAP-A keeps the timestamp from whenever the SPS/PPS first arrived
+                            // (possibly minutes ago); replaying it unchanged in front of a current
+                            // keyframe makes consumers see a huge RTP timestamp jump, which
+                            // ffmpeg-based consumers "fix" by duplicating frames to fill the gap.
+                            // The sequence numbers are re-based relative to the keyframe so the
+                            // replayed stream is contiguous; a sequence gap between the cached
+                            // param sets and the keyframe fragments makes consumers discard the
+                            // first keyframe and wait for the next GOP.
+                            let seq = packet.sequence_number.wrapping_sub(
+                                (ps.rtp_packets.len() - i) as u16,
+                            );
+                            let pkt = align_param_set(ps_pkt, packet.timestamp, seq);
+                            gop.bytes += pkt.raw.len();
+                            gop.packets.push(pkt);
                         }
-                    } else {
-                        self.gop_full.store(true, Ordering::Relaxed);
+                        gop.keyframe_ts = Some(packet.timestamp);
+                    }
+                    gop.bytes += pkt_len;
+                    gop.packets.push(packet.clone());
+                    gop.keyframe_end = gop.packets.len();
+                } else if !self.gop_full.load(Ordering::Relaxed) {
+                    let mut gop = self.gop_cache.write().unwrap();
+                    if !gop.packets.is_empty() {
+                        if gop.packets.len() < Self::MAX_GOP_PACKETS && gop.bytes + pkt_len <= Self::MAX_GOP_BYTES {
+                            let in_keyframe = gop.keyframe_ts == Some(packet.timestamp)
+                                && gop.keyframe_end == gop.packets.len();
+                            gop.bytes += pkt_len;
+                            gop.packets.push(packet.clone());
+                            if in_keyframe {
+                                gop.keyframe_end = gop.packets.len();
+                            }
+                        } else {
+                            self.gop_full.store(true, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -402,6 +410,7 @@ impl Track {
     }
 
     pub fn get_gop_packets(&self) -> Vec<RtpPacket> {
+        if !self.gop_enabled { return Vec::new(); }
         self.gop_cache.read().unwrap().packets.clone()
     }
 
@@ -1163,5 +1172,22 @@ mod tests {
 
         let annex_b = rtp_packets_to_annex_b(false, &[fu_start, fu_end, fu_dangling]);
         assert_eq!(annex_b, vec![0, 0, 0, 1, 0x65, 0x11, 0x22, 0x33, 0x44]);
+    }
+
+    #[test]
+    fn test_track_gop_disabled_still_caches_param_sets() {
+        let track = Track::new_with_gop(Codec::new_h264(), MediaKind::Video, 100, false);
+
+        let sps = vec![0x67, 0x42, 0x00, 0x1f];
+        let pps = vec![0x68, 0xce, 0x38, 0x80];
+        let idr = vec![0x65; 128];
+
+        track.send(RtpPacket::create(96, 1, 1000, 0x1234, false, &sps));
+        track.send(RtpPacket::create(96, 2, 1000, 0x1234, false, &pps));
+        track.send(RtpPacket::create(96, 3, 1000, 0x1234, true, &idr));
+
+        let cached_ps = track.get_param_sets();
+        assert!(!cached_ps.is_empty(), "SPS/PPS must still cache when gop_cache is off");
+        assert!(track.get_gop_packets().is_empty(), "GOP frames must not be cached when gop_cache is off");
     }
 }

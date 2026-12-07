@@ -20,10 +20,12 @@
 # standalone auxiliary streams, uncomment and configure below:
 #
 # streams:
-#   # Standard RTSP camera with 2-way audio (Live555 / Reolink / ONVIF backchannel)
+#   # Expanded form with per-stream options:
 #   front_door:
-#     - "rtsp://admin:password@198.51.100.50:554/h264Preview_01_main#backchannel=1"
-#     - "ffmpeg:front_door#audio=opus"
+#     sources:
+#       - "rtsp://admin:password@198.51.100.50:554/h264Preview_01_main#backchannel=1"
+#     keep_warm_secs: 86400    # keep producer alive after last consumer (seconds)
+#     gop_cache: true         # cache last keyframe+P-frames for instant first-frame replay to new WebRTC/MSE/RTSP/SIP consumers (default true); set false to save ~2MB per video track (consumers then wait for next live keyframe)
 #   # 4K H.265 (HEVC) Camera
 #   driveway:
 #     - "rtsp://admin:password@198.51.100.51:554/stream1"

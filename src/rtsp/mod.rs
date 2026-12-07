@@ -283,9 +283,10 @@ impl RtspServer {
                         // Parse SDP from announce body
                         let sdp_str = String::from_utf8_lossy(&req.body);
                         debug!(sdp = %sdp_str, "Received SDP on ANNOUNCE");
-                        let tracks = parse_sdp_tracks(&sdp_str);
 
                         let stream_obj = self.streams.get_or_create(&stream_id).await;
+                        let tracks = parse_sdp_tracks(&sdp_str, stream_obj.gop_cache);
+
                         for (idx, track) in tracks.iter().enumerate() {
                             let ch = (idx * 2) as u8;
                             if (ch as usize) < channel_table.len() {
@@ -858,7 +859,7 @@ impl TrackDraft {
         }
     }
 
-    fn to_track(&self) -> Arc<Track> {
+    fn to_track(&self, gop_enabled: bool) -> Arc<Track> {
         let codec = Codec {
             name: self.name.to_uppercase(),
             clock_rate: self.clock_rate,
@@ -871,12 +872,12 @@ impl TrackDraft {
         } else {
             Track::DEFAULT_AUDIO_CAPACITY
         };
-        Arc::new(Track::new(codec, self.kind, cap))
+        Arc::new(Track::new_with_gop(codec, self.kind, cap, gop_enabled))
     }
 }
 
 /// Simple parser for SDP payload types and tracks
-fn parse_sdp_tracks(sdp: &str) -> Vec<Arc<Track>> {
+fn parse_sdp_tracks(sdp: &str, gop_enabled: bool) -> Vec<Arc<Track>> {
     let mut tracks = Vec::new();
     let mut current_draft: Option<TrackDraft> = None;
 
@@ -884,7 +885,7 @@ fn parse_sdp_tracks(sdp: &str) -> Vec<Arc<Track>> {
         let line = line.trim();
         if let Some(m) = line.strip_prefix("m=") {
             if let Some(draft) = current_draft.take() {
-                tracks.push(draft.to_track());
+                tracks.push(draft.to_track(gop_enabled));
             }
 
             let parts: Vec<&str> = m.split_whitespace().collect();
@@ -931,12 +932,12 @@ fn parse_sdp_tracks(sdp: &str) -> Vec<Arc<Track>> {
     }
 
     if let Some(draft) = current_draft.take() {
-        tracks.push(draft.to_track());
+        tracks.push(draft.to_track(gop_enabled));
     }
 
     if tracks.is_empty() {
         // Fallback default H264 track
-        tracks.push(Arc::new(Track::new(Codec::new_h264(), MediaKind::Video, Track::DEFAULT_VIDEO_CAPACITY)));
+        tracks.push(Arc::new(Track::new_with_gop(Codec::new_h264(), MediaKind::Video, Track::DEFAULT_VIDEO_CAPACITY, gop_enabled)));
     }
 
     tracks
